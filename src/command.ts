@@ -28,6 +28,7 @@ import { type CacheUsageSample } from "./stats-report.ts";
 import { describeOverviewStripOutcome, describeSkillCompressionOutcome } from "./prompt-rewrite.ts";
 import { describePromptCacheRetentionDecision, getLastPromptCacheRetentionDecision, LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_ENV } from "./retention.ts";
 import { buildCacheWarmingDiagnosis, type CacheWarmingSetting } from "./cache-warming.ts";
+import { RETENTION_MENU_ITEM, retentionDoctorLine, runRetentionCommand, selectRetentionMode } from "./fork-retention-command.ts";
 import { type WarmingTierInfo, describeCacheRetentionSyncForDoctor, describeWarmingTier, syncCacheRetentionEnvForModel } from "./retention-sync.ts";
 import { type LongRetentionEffect, describeLongRetentionEffect, longRetentionEffect } from "./long-retention.ts";
 
@@ -144,7 +145,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
           : [];
         const kimiBaseUrlLines = buildKimiBaseUrlDoctorLines(model);
         const modelsJsonLintLines = buildModelsJsonLintDoctorLines();
-        const retentionLines = describeCacheRetentionSyncForDoctor(selectedModel, cmdCtx);
+        const retentionLines = [retentionDoctorLine(), ...describeCacheRetentionSyncForDoctor(selectedModel, cmdCtx)];
         const fullDiagnosis = [routeNote, diagnosis, ...retentionLines, kimiBaseUrlLines.length > 0 ? kimiBaseUrlLines.join("\n") : undefined, modelsJsonLintLines.length > 0 ? modelsJsonLintLines.join("\n") : undefined, describeSkillCompressionOutcome(), describeOverviewStripOutcome(), describePromptCacheRetentionDecision(getLastPromptCacheRetentionDecision()), ...warmingLines, ...lowHitLines].filter((line) => line !== undefined).join("\n");
         cmdCtx.ui.notify(fullDiagnosis, "info");
       } else if (subcommand === "stats") {
@@ -164,6 +165,13 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         const configKey = commandParts[1];
         const requestedMode = commandParts[2];
         const feature = configKey ? FEATURE_COMMAND_MAP[configKey] : undefined;
+        if (configKey === "retention") {
+          await runRetentionCommand(requestedMode, cmdCtx, selectedModel, async () => {
+            clearLastStatusText();
+            await publishStatus(cmdCtx, model);
+          });
+          return;
+        }
         if (feature && (requestedMode === "on" || requestedMode === "off")) {
           try {
             await writePersistedFeature(feature, requestedMode === "on");
@@ -196,6 +204,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
           cmdCtx.ui.notify(
             `Usage: /cache-optimizer config footer-mode total|session|process\n` +
             `       /cache-optimizer config prompt-rewrite|virtual-rewrite|skill-compression|openai-cache-key|tool-order|zero-price-warming|stats-incremental on|off\n` +
+            `       /cache-optimizer config retention long|short|none|startup\n` +
             `       /cache-optimizer config reset\n` +
             `Current footer mode: ${resolved.mode} (${resolved.source})`,
             "info",
@@ -999,6 +1008,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             "Rollback — Undo the latest confirmed fix",
             "Footer mode — Choose total, session, or process stats",
             "Reset — Reset local provider/model stats",
+            RETENTION_MENU_ITEM,
             "Cancel",
           ];
           const choice = await cmdCtx.ui.select("Cache Optimizer", menuOptions);
@@ -1029,6 +1039,9 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
                   ? "process"
                   : undefined;
             if (nextMode) await handleCacheOptimizerCommand(`config footer-mode ${nextMode}`, cmdCtx);
+          } else if (choice === RETENTION_MENU_ITEM) {
+            const nextRetention = await selectRetentionMode(cmdCtx);
+            if (nextRetention) await handleCacheOptimizerCommand(`config retention ${nextRetention}`, cmdCtx);
           } else if (choice === menuOptions[9]) {
             await handleCacheOptimizerCommand("reset", cmdCtx);
           }
@@ -1048,6 +1061,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         diagnosis.push("  compat  — Show compat suggestion with edit location");
         diagnosis.push("  config prompt-rewrite|virtual-rewrite|skill-compression|openai-cache-key|tool-order|zero-price-warming|stats-incremental on|off — Persist feature settings");
         diagnosis.push("  config footer-mode total|session|process — Persist the footer stats mode");
+        diagnosis.push("  config retention long|short|none|startup — Persist the cache retention mode (fork)");
         diagnosis.push("  config reset — Remove persistent feature overrides");
         diagnosis.push("  fix     — Auto-fix compat issues (writes models.json or extension config, requires UI)");
         diagnosis.push("  fix prompt-cache — Add promptCache lifetimes so Pi's cache warming can run");

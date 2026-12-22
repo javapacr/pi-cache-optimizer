@@ -1,5 +1,6 @@
 import { type PiModel, type MutableEnv, isNonEmptyString } from "./common.ts";
-import { isRuntimeOptimizerEnabled } from "./config.ts";
+import { configuredCacheRetention, isRuntimeOptimizerEnabled } from "./config.ts";
+import { applyCacheRetentionMode, resolveCacheRetentionMode } from "./fork-retention.ts";
 import { readPromptCacheTier } from "./cache-warming.ts";
 import { type LongRetentionEffect, describeLongRetentionEffect, isLongRetentionCompatSwitchable, longRetentionEffect } from "./long-retention.ts";
 import { isNativeVirtualModel } from "./model-identity.ts";
@@ -40,6 +41,7 @@ import { resolveRouteModel } from "./routing.ts";
  */
 export type CacheRetentionSyncReason =
   | "disabled"
+  | "fork-retention-setting"
   | "no-model"
   | "native-virtual"
   | "built-in-api"
@@ -78,6 +80,8 @@ export function decideCacheRetentionForModel(
   optimizerEnabled: boolean = isRuntimeOptimizerEnabled(),
 ): CacheRetentionSyncDecision {
   if (!optimizerEnabled) return { forceLong: false, reason: "disabled" };
+  // fork: a retention setting other than long decides for every model.
+  if (resolveCacheRetentionMode(configuredCacheRetention()).mode !== "long") return { forceLong: false, reason: "fork-retention-setting" };
   if (!model) return { forceLong: true, reason: "no-model" };
   if (isNativeVirtualModel(model)) return { forceLong: true, reason: "native-virtual", api: model.api };
   const physical = transportModel(model, ctx);
@@ -105,6 +109,7 @@ export function syncCacheRetentionEnvForModel(
 ): CacheRetentionSyncDecision {
   const decision = decideCacheRetentionForModel(model, ctx, optimizerEnabled);
   if (decision.forceLong) requestLongCacheRetention(env, baseline);
+  else if (decision.reason === "fork-retention-setting") applyCacheRetentionMode(resolveCacheRetentionMode(configuredCacheRetention()).mode, env, baseline);
   else restoreCacheRetentionEnv(baseline, env);
   return decision;
 }

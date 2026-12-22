@@ -2,6 +2,7 @@ import { type AtomicTargetGuard, atomicCreateTextFileNoReplace, atomicReplaceTex
 import { LOG_PREFIX, type MutableEnv, asRecord, getErrorCode, isNonEmptyString } from "./common.ts";
 import { STATE_DIR } from "./paths.ts";
 import { PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, restoreCacheRetentionEnv } from "./retention.ts";
+import { type CacheRetentionMode, applyCacheRetentionMode, formatCacheRetentionSetting, parseCacheRetentionMode, resolveCacheRetentionMode } from "./fork-retention.ts";
 import { type Stats, readFileSync } from "node:fs";
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -56,6 +57,7 @@ export type PersistedCacheOptimizerConfigV3 = {
   footerMode?: FooterStatsMode;
   promptCacheKey?: { omit?: string[] };
   features?: Partial<Record<PersistedCacheOptimizerFeature, boolean>>;
+  retention?: CacheRetentionMode;
 };
 
 export type PersistedCacheOptimizerConfig = PersistedCacheOptimizerConfigV1 | PersistedCacheOptimizerConfigV2 | PersistedCacheOptimizerConfigV3;
@@ -135,7 +137,7 @@ export function parseFooterStatsMode(value: unknown): FooterStatsMode | undefine
 export function parsePersistedCacheOptimizerConfig(value: unknown): PersistedCacheOptimizerConfig | undefined {
   const record = asRecord(value);
   if (!record || (record.version !== 1 && record.version !== 2 && record.version !== 3)) return undefined;
-  const allowedTopLevel = new Set(record.version === 1 ? ["version", "footerMode"] : record.version === 2 ? ["version", "footerMode", "promptCacheKey"] : ["version", "footerMode", "promptCacheKey", "features"]);
+  const allowedTopLevel = new Set(record.version === 1 ? ["version", "footerMode"] : record.version === 2 ? ["version", "footerMode", "promptCacheKey"] : ["version", "footerMode", "promptCacheKey", "features", "retention"]);
   if (Object.keys(record).some((key) => !allowedTopLevel.has(key))) return undefined;
   const footerMode = parseFooterStatsMode(record.footerMode);
   if (record.footerMode !== undefined && !footerMode) return undefined;
@@ -146,6 +148,9 @@ export function parsePersistedCacheOptimizerConfig(value: unknown): PersistedCac
   const featuresRecord = asRecord(rawFeatures);
   const featureNames = new Set<PersistedCacheOptimizerFeature>(["promptRewrite", "virtualRewrite", "skillCompression", "openAICacheKey", "toolOrder", "zeroPriceWarming", "statsIncremental"]);
   if (featuresRecord && Object.keys(featuresRecord).some((key) => !featureNames.has(key as PersistedCacheOptimizerFeature) || typeof featuresRecord[key] !== "boolean")) return undefined;
+
+  // fork: an invalid value is dropped alone; the rest of the file still applies.
+  const retention = record.version === 3 ? parseCacheRetentionMode(record.retention) : undefined;
 
   const rawPromptCacheKey = record.promptCacheKey;
   if (rawPromptCacheKey !== undefined && !asRecord(rawPromptCacheKey)) return undefined;
@@ -159,6 +164,7 @@ export function parsePersistedCacheOptimizerConfig(value: unknown): PersistedCac
     version: record.version === 3 ? 3 : 2,
     ...(footerMode ? { footerMode } : {}),
     ...(uniqueOmit && uniqueOmit.length > 0 ? { promptCacheKey: { omit: uniqueOmit } } : {}),
+    ...(retention ? { retention } : {}),
     ...(featuresRecord ? { features: Object.fromEntries(Object.entries(featuresRecord)) as Partial<Record<PersistedCacheOptimizerFeature, boolean>> } : {}),
   } as PersistedCacheOptimizerConfigV3;
 }
@@ -166,8 +172,10 @@ export function parsePersistedCacheOptimizerConfig(value: unknown): PersistedCac
 export function normalizePersistedCacheOptimizerConfig(value: PersistedCacheOptimizerConfig | undefined): PersistedCacheOptimizerConfigV3 {
   if (!value) return { version: 2 };
   const features = value.version === 3 ? value.features : undefined;
+  const retention = value.version === 3 ? value.retention : undefined;
   return {
-    version: features ? 3 : 2,
+    ...(retention ? { retention } : {}),
+    version: features || retention ? 3 : 2,
     ...(value.footerMode ? { footerMode: value.footerMode } : {}),
     ...(value.version !== 1 && value.promptCacheKey ? { promptCacheKey: value.promptCacheKey } : {}),
     ...(features ? { features } : {}),
@@ -271,9 +279,10 @@ export async function writePersistedFooterMode(
   await withModelsJsonTransactionLock(() => writePersistedFooterModeUnlocked(mode, configPath));
 }
 
-async function updatePersistedFeatures(
+export async function updatePersistedFeatures(
   update: (features: Partial<Record<PersistedCacheOptimizerFeature, boolean>>) => PersistedCacheOptimizerConfigV3["features"],
   configPath: string,
+  patch: Pick<PersistedCacheOptimizerConfigV3, "retention"> = {},
 ): Promise<void> {
   await withModelsJsonTransactionLock(async () => {
     let targetInfo: Stats | undefined;
@@ -300,6 +309,7 @@ async function updatePersistedFeatures(
     const current = normalizePersistedCacheOptimizerConfig(raw);
     await writePersistedCacheOptimizerConfigUnlocked({
       ...current,
+      ...patch,
       version: 3,
       features: update(current.features ?? {}),
     }, configPath, guard);
@@ -336,6 +346,14 @@ export function footerStatsMode(
 }
 
 export let persistedCacheOptimizerConfig = readPersistedCacheOptimizerConfig();
+
+/** fork: an accessor, because Pi's jiti loader freezes imported `export let` bindings. */
+export function configuredCacheRetention(): CacheRetentionMode | undefined {
+  return persistedCacheOptimizerConfig.retention;
+}
+
+// fork: replaces the top-level requestLongCacheRetention() in src/retention.ts.
+applyCacheRetentionMode(resolveCacheRetentionMode(persistedCacheOptimizerConfig.retention).mode);
 
 export let persistedFooterStatsMode = persistedCacheOptimizerConfig.footerMode;
 
@@ -387,6 +405,7 @@ export function getOptimizerRuntimeModeLines(): string[] {
   lines.push(`• OpenAI prompt_cache_key fallback: ${shouldInjectOpenAIPromptCacheKey() ? "on" : "off"}`);
   lines.push(`• Footer cache stats: on${runtimeOptimizerEnabled ? "" : " (comparison mode)"}`);
   lines.push(`• Compat warnings: ${runtimeOptimizerEnabled ? "on" : "off"}`);
+  lines.push(`• ${formatCacheRetentionSetting(persistedCacheOptimizerConfig.retention)}`);
   lines.push(`• ${PI_CACHE_RETENTION_ENV}: ${process.env[PI_CACHE_RETENTION_ENV] ?? "(unset)"}`);
   lines.push(`• Persistent feature overrides: ${Object.keys(persistedCacheOptimizerConfig.features ?? {}).length > 0 ? "configured" : "none"}`);
   if (!runtimeOptimizerEnabled) {
@@ -414,6 +433,7 @@ export function formatPersistentFeatureConfig(): string {
     const source = features[feature] !== undefined ? "config" : hasEnv ? "env" : "default";
     lines.push(`• ${label}: ${featureEnabled(feature, envName, defaultValue) ? "on" : "off"} (${source})`);
   }
+  lines.push(`• ${formatCacheRetentionSetting(persistedCacheOptimizerConfig.retention)}`);
   return lines.join("\n");
 }
 

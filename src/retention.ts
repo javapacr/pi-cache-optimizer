@@ -233,4 +233,4 @@ export const STARTUP_CACHE_RETENTION_ENV = getOrCaptureCacheRetentionBaseline();
 // syncCacheRetentionEnvForModel (src/retention-sync.ts) restores the startup
 // value for extension-provider apis and when /cache-optimizer disable runs.
 // ============================================================
-requestLongCacheRetention();
+// fork: src/config.ts applies the configured mode at load instead (docs/fork.md).
