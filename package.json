@@ -1,6 +1,6 @@
 {
   "name": "pi-cache-optimizer",
-  "version": "2.10.5",
+  "version": "2.10.13",
   "description": "Improve Pi prompt/KV cache hit rates with stable prompts, OpenAI-compatible cache keys, proxy compat warnings, and footer cache stats.",
   "keywords": [
     "pi-package",
@@ -17,7 +17,8 @@
   "license": "MIT",
   "files": [
     "index.ts",
-    "src"
+    "src",
+    "CHANGELOG.md"
   ],
   "pi": {
     "extensions": [
@@ -37,7 +38,7 @@
     "check:modules": "node scripts/check-module-graph.mjs"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.5.0",
+    "@earendil-works/pi-coding-agent": "^1.9.1",
     "@earendil-works/pi-server": "^1.1.0",
     "@types/node": "^22.0.0",
     "jiti": "^2.7.0",

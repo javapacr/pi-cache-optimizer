@@ -245,6 +245,15 @@ describe("OpenAI-compatible request contracts", () => {
         );
       }
 
+      // Pi up to 1.5.x sets supportsDeveloperRole: false; Pi 1.6.0 omits it.
+      for (const supportsDeveloperRole of [false, undefined]) {
+        assert.equal(
+          t.isPiBuiltInLlamaCppModel({ ...builtIn, compat: { ...builtIn.compat, supportsDeveloperRole } } as PiModel),
+          true,
+          `supportsDeveloperRole: ${supportsDeveloperRole}`,
+        );
+      }
+
       // Same-id providers with routing/cache overrides or a different
       // transport fingerprint remain ordinary OpenAI-compatible channels.
       for (const [name, compat] of Object.entries({
@@ -252,6 +261,10 @@ describe("OpenAI-compatible request contracts", () => {
         sessionAffinityFormat: { sessionAffinityFormat: "openai" },
         longRetention: { supportsLongCacheRetention: true },
         developerRole: { supportsDeveloperRole: true },
+        promptCacheKeyMode: { promptCacheKeyMode: "disabled" },
+        cacheControlFormat: { cacheControlFormat: "anthropic" },
+        openRouterRouting: { openRouterRouting: { only: ["x"] } },
+        vercelGatewayRouting: { vercelGatewayRouting: { only: ["x"] } },
       })) {
         assert.equal(t.isPiBuiltInLlamaCppModel({ ...builtIn, compat: { ...builtIn.compat, ...compat } } as PiModel), false, name);
       }
@@ -464,8 +477,10 @@ describe("OpenAI-compatible request contracts", () => {
         internals.resolveEffectiveCompatFromConfig(registered as PiModel, JSON.parse(await readFile(modelsPath, "utf8"))).sendSessionAffinityHeaders,
         true,
       );
+      // Pi 1.5.2 writes auth.json in the background; let it finish before the directory is removed.
+      await (runtime as { settleCredentialWrites?: () => Promise<void> }).settleCredentialWrites?.();
     } finally {
-      await rm(tempAgentDir, { recursive: true, force: true });
+      await rm(tempAgentDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -727,7 +742,17 @@ describe("OpenAI-compatible request contracts", () => {
         undefined,
       );
 
-      // The extension-owned config is the only per-model opt-out. It removes
+      // Pi 1.5.1+ compat.promptCacheKeyMode "disabled" is the user's own opt-out:
+      // Pi omits the key and the fallback must not put it back.
+      const disabledModel = { ...runtimeModel, compat: { promptCacheKeyMode: "disabled" } } as any;
+      assert.equal(fresh.__internals_for_tests.shouldInjectOpenAIPromptCacheKeyForModel(disabledModel), false);
+      assert.equal(request({ payload: { messages: [] } }, { ...context, model: disabledModel }), undefined);
+      for (const mode of ["auto", "enabled"]) {
+        const other = { ...runtimeModel, compat: { promptCacheKeyMode: mode } } as any;
+        assert.equal(fresh.__internals_for_tests.shouldInjectOpenAIPromptCacheKeyForModel(other), true);
+      }
+
+      // The extension-owned config also omits the key. It removes
       // both spellings after Pi/core request mutations have already run.
       fresh.__internals_for_tests.setPersistedCacheOptimizerConfig({
         version: 2,
@@ -779,6 +804,18 @@ describe("OpenAI-compatible request contracts", () => {
 });
 
 describe("Anthropic cache-control TTL safety", () => {
+  test("finds controls in single-block and nested content forms", () => {
+    const payload = {
+      tools: { input_schema: { cache_control: { type: "ephemeral" } } },
+      system: { content: { cache_control: { type: "ephemeral", ttl: "1h" } } },
+      messages: [{ content: { blocks: [{ cache_control: { type: "ephemeral", ttl: "1h" } }] } }],
+    };
+
+    assert.equal(internals.normalizeAnthropicCacheControlTtlOrder(payload), true);
+    assert.equal(payload.system.content.cache_control.ttl, undefined);
+    assert.equal(payload.messages[0].content.blocks[0].cache_control.ttl, undefined);
+  });
+
   test("downgrades every long breakpoint when a short-to-long transition is visible", () => {
     const payload = {
       tools: [{ cache_control: { type: "ephemeral" } }],

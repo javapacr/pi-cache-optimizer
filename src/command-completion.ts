@@ -1,5 +1,5 @@
 import { type PersistedCacheOptimizerFeature } from "./config.ts";
-import { CACHE_RETENTION_MODES } from "./retention.ts";
+import { CACHE_RETENTION_MODES } from "./fork-retention.ts";
 
 export type CommandCompletionItem = {
   value: string;
