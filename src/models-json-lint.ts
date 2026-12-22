@@ -16,23 +16,28 @@ import { MODELS_JSON_PATH } from "./paths.ts";
  * Known key sets are copied from Pi 1.7.0 (1.4.0 added compat imageInput and sendImageOptInHeader; 1.5.0 changed no keys;
  * 1.5.1 added compat promptCacheKeyMode, requiresNonNullAssistantContent, requiresToolsWithToolHistory and supportsMessageThreads;
  * 1.6.0 changed no keys; 1.6.1 added a Google compat schema whose only key, supportsStrictMode, was already known;
- * 1.7.0 added compat supportsReasoningReplay):
+ * 1.7.0 added compat supportsReasoningReplay; 1.8.0 to 1.10.0 changed no keys; 1.11.0 added compat thinkingConfig and
+ * requiresToolCallId, provider imageModelOverrides and classifierModelOverrides, and image and decision model entries
+ * (`"type": "image" | "classifier"`, image `output`); a models[] entry is linted against the union of the three entry kinds):
  * - @earendil-works/pi-coding-agent dist/core/model-config.js
- *   (ModelsConfigSchema, ProviderConfigSchema, ModelDefinitionSchema, ModelOverrideSchema)
+ *   (ModelsConfigSchema, ProviderConfigSchema, ModelDefinitionSchema, ModelOverrideSchema and the image/decision variants)
  * - @earendil-works/pi-ai dist/providers/compat-schema.js
  *   (ProviderCompatSchema = merged properties of every per-API compat schema)
  */
-export const MODELS_JSON_SCHEMA_SOURCE_VERSION = "1.7.0";
+export const MODELS_JSON_SCHEMA_SOURCE_VERSION = "1.11.0";
 
 export const MODELS_JSON_ROOT_KEYS: readonly string[] = ["$schema", "providers"];
 
 export const MODELS_JSON_PROVIDER_KEYS: readonly string[] = [
   "name", "baseUrl", "apiKey", "api", "oauth", "headers", "compat", "authHeader", "models", "modelOverrides",
+  "imageModelOverrides", "classifierModelOverrides",
 ];
 
 export const MODELS_JSON_MODEL_DEFINITION_KEYS: readonly string[] = [
   "id", "name", "api", "baseUrl", "reasoning", "thinkingLevelMap", "input", "inputLimits", "cost", "promptCache",
   "contextWindow", "maxTokens", "samplingParams", "samplingParamsByThinkingLevel", "headers", "compat",
+  // Pi 1.11.0: entry kind, and the image entry's output modalities.
+  "type", "output",
 ];
 
 export const MODELS_JSON_MODEL_OVERRIDE_KEYS: readonly string[] = [
@@ -40,20 +45,30 @@ export const MODELS_JSON_MODEL_OVERRIDE_KEYS: readonly string[] = [
   "contextWindow", "maxTokens", "samplingParams", "samplingParamsByThinkingLevel", "headers", "compat",
 ];
 
-/** Object.keys(ProviderCompatSchema.properties) in Pi 1.7.0, sorted. */
+/** imageModelOverrides entries (Pi 1.11.0). */
+export const MODELS_JSON_IMAGE_MODEL_OVERRIDE_KEYS: readonly string[] = [
+  "name", "input", "inputLimits", "cost", "headers", "output",
+];
+
+/** classifierModelOverrides entries (Pi 1.11.0). Their compat is a subset of the compat keys below. */
+export const MODELS_JSON_CLASSIFIER_MODEL_OVERRIDE_KEYS: readonly string[] = [
+  "name", "input", "inputLimits", "cost", "headers", "contextWindow", "compat",
+];
+
+/** Object.keys(ProviderCompatSchema.properties) in Pi 1.11.0, sorted. */
 export const MODELS_JSON_COMPAT_KEYS: readonly string[] = [
   "allowEmptySignature", "allowedFallbackModels", "cacheControlFormat", "chatTemplateArgs", "chatTemplateKwargs",
   "forceAdaptiveThinking", "imageInput", "maxTokensField", "openRouterRouting", "promptCacheKeyMode",
   "requiresAssistantAfterToolResult", "requiresNonNullAssistantContent",
   "requiresReasoningContentOnAssistantMessages", "requiresThinkingAsText", "requiresToolResultName",
-  "requiresToolsWithToolHistory", "sendImageOptInHeader", "sendSessionAffinityHeaders", "sessionAffinityFormat",
+  "requiresToolCallId", "requiresToolsWithToolHistory", "sendImageOptInHeader", "sendSessionAffinityHeaders", "sessionAffinityFormat",
   "supportsAdditionalTools", "supportsCacheControlOnTools", "supportsDeveloperRole",
   "supportsEagerToolInputStreaming", "supportsExplicitPromptCacheMode", "supportsFinishReason",
   "supportsLongCacheRetention", "supportsMaxOutputTokens", "supportsMessageThreads", "supportsMidConvoEffort",
   "supportsMidConvoSystemMessages", "supportsMidConvoToolAdditions", "supportsMidConvoToolChanges",
   "supportsOpenAIGrammarTools", "supportsReasoningEffort", "supportsReasoningReplay", "supportsStore", "supportsStrictMode",
   "supportsStrictTools", "supportsTemperature", "supportsThinkingTokenBudget", "supportsToolSearch",
-  "supportsUsageInStreaming", "thinkingFormat", "thinkingTokenBudgetField", "vercelGatewayRouting", "vllmPriority",
+  "supportsUsageInStreaming", "thinkingConfig", "thinkingFormat", "thinkingTokenBudgetField", "vercelGatewayRouting", "vllmPriority",
   "zaiToolStream",
 ];
 
@@ -64,7 +79,10 @@ export type ModelsJsonKeyLevel =
   | "model"
   | "modelCompat"
   | "modelOverride"
-  | "modelOverrideCompat";
+  | "modelOverrideCompat"
+  | "imageModelOverride"
+  | "classifierModelOverride"
+  | "classifierModelOverrideCompat";
 
 export interface ModelsJsonKeyTypo {
   /** Display path, e.g. `providers["opencode-go"].model0verrides`. */
@@ -203,6 +221,26 @@ export function lintModelsJsonKeys(config: unknown): ModelsJsonKeyTypo[] {
           lintObject(override, MODELS_JSON_MODEL_OVERRIDE_KEYS, overridePath, "modelOverride", out, { providerId, modelId });
           const compat = asRecord(override.compat);
           if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${overridePath}.compat`, "modelOverrideCompat", out, { providerId, modelId });
+        }
+      }
+      const imageOverrides = asRecord(provider.imageModelOverrides);
+      if (imageOverrides) {
+        for (const [modelId, overrideValue] of Object.entries(imageOverrides)) {
+          const override = asRecord(overrideValue);
+          if (!override) continue;
+          const overridePath = `${providerPath}.imageModelOverrides[${JSON.stringify(modelId)}]`;
+          lintObject(override, MODELS_JSON_IMAGE_MODEL_OVERRIDE_KEYS, overridePath, "imageModelOverride", out, { providerId, modelId });
+        }
+      }
+      const classifierOverrides = asRecord(provider.classifierModelOverrides);
+      if (classifierOverrides) {
+        for (const [modelId, overrideValue] of Object.entries(classifierOverrides)) {
+          const override = asRecord(overrideValue);
+          if (!override) continue;
+          const overridePath = `${providerPath}.classifierModelOverrides[${JSON.stringify(modelId)}]`;
+          lintObject(override, MODELS_JSON_CLASSIFIER_MODEL_OVERRIDE_KEYS, overridePath, "classifierModelOverride", out, { providerId, modelId });
+          const compat = asRecord(override.compat);
+          if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${overridePath}.compat`, "classifierModelOverrideCompat", out, { providerId, modelId });
         }
       }
     }

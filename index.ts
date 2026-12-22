@@ -1879,8 +1879,9 @@ export default function (pi: ExtensionAPI) {
     // empty section shells and move the identity text away from the start; measured
     // prefix stability was identical with and without it. On a structured host no
     // forced prompt is returned: it would replace every system message and drop
-    // those later sections. Pi overwrites the `model` option after the hooks, so
-    // event.systemPrompt (and the cache hint built from it) can name a stale model.
+    // those later sections. Pi 1.9.x overwrites the `model` option after the hooks, so
+    // there event.systemPrompt (and the cache hint built from it) can name a stale model;
+    // Pi 1.10.0+ builds it for the current model before this hook.
     const model = routedModel ?? _ctx.model;
     // Pi 0.99+ native virtual selections pick the physical model per request,
     // after this system prompt is built, so the API cannot be decided here.
