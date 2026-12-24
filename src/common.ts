@@ -13,6 +13,18 @@ export function asRecord(value: unknown): UnknownRecord | undefined {
   return value as UnknownRecord;
 }
 
+/**
+ * Whether a raw models.json `providers[].models[]` entry is a chat model.
+ * Pi 1.11 added `"type": "image" | "classifier"` entries and matches entries
+ * by (type, id) with an omitted type meaning "chat", so a same-id image or
+ * decision entry is a different model. Every lookup of a models[] entry by id
+ * on behalf of the selected (chat) model must skip non-chat entries.
+ */
+export function isChatModelEntry(entry: unknown): boolean {
+  const type = asRecord(entry)?.type;
+  return type === undefined || type === "chat";
+}
+
 export function lower(value: unknown): string {
   return typeof value === "string" ? value.toLowerCase() : "";
 }

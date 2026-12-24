@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { type UnknownRecord, asRecord } from "./common.ts";
+import { type UnknownRecord, asRecord, isChatModelEntry } from "./common.ts";
 import { parseJsonc } from "./jsonc.ts";
 import { MODELS_JSON_PATH } from "./paths.ts";
 
@@ -95,6 +95,8 @@ export interface ModelsJsonKeyTypo {
   providerId?: string;
   /** models[].id or the modelOverrides entry name, for model-scoped levels. */
   modelId?: string;
+  /** The models[] entry's `type` (Pi 1.11: "chat", "image" or "classifier") when it is a string; omitted means chat. */
+  modelType?: string;
 }
 
 /** Lowercase, read 0 as o and 1 as l, drop `-` and `_`. */
@@ -132,18 +134,35 @@ export function damerauLevenshtein(a: string, b: string, max = Number.POSITIVE_I
 
 const MAX_TYPO_DISTANCE = 2;
 const MIN_DISTANCE_KEY_LENGTH = 6;
+const MIN_SHORT_TARGET_KEY_LENGTH = 3;
+
+/**
+ * Short known keys that still get a distance-1 near-miss check below
+ * MIN_DISTANCE_KEY_LENGTH, per level. Only a models[] entry's `type` is
+ * listed: a misspelled `type` (e.g. `tpye`) silently turns an image or
+ * decision entry into a chat model when it has no `api` of its own. Other
+ * short keys (id, name, api, cost) stay exact-or-normalized only, so short
+ * personal annotations never produce noise.
+ */
+const MODEL_DEFINITION_SHORT_TARGET_KEYS: readonly string[] = ["type"];
 
 /**
  * Return the known key `key` most likely meant, or undefined when it is an
- * exact known key or does not resemble one closely enough.
+ * exact known key or does not resemble one closely enough. `shortTargets`
+ * are known keys that short keys (3 to 5 characters) may also match at
+ * distance 1.
  */
-export function suggestKnownKey(key: string, known: readonly string[]): string | undefined {
+export function suggestKnownKey(key: string, known: readonly string[], shortTargets: readonly string[] = []): string | undefined {
   if (known.includes(key)) return undefined;
   const normalized = normalizeModelsJsonKey(key);
   for (const candidate of known) {
     if (normalizeModelsJsonKey(candidate) === normalized) return candidate;
   }
-  if (key.length < MIN_DISTANCE_KEY_LENGTH) return undefined;
+  if (key.length < MIN_DISTANCE_KEY_LENGTH) {
+    if (key.length < MIN_SHORT_TARGET_KEY_LENGTH) return undefined;
+    const lowered = key.toLowerCase();
+    return shortTargets.find((candidate) => known.includes(candidate) && damerauLevenshtein(lowered, candidate.toLowerCase(), 1) <= 1);
+  }
   let best: string | undefined;
   let bestDistance = MAX_TYPO_DISTANCE + 1;
   const lowered = key.toLowerCase();
@@ -171,10 +190,11 @@ function lintObject(
   basePath: string,
   level: ModelsJsonKeyLevel,
   out: ModelsJsonKeyTypo[],
-  scope: { providerId?: string; modelId?: string },
+  scope: { providerId?: string; modelId?: string; modelType?: string },
+  shortTargets: readonly string[] = [],
 ): void {
   for (const key of Object.keys(record)) {
-    const suggestion = suggestKnownKey(key, known);
+    const suggestion = suggestKnownKey(key, known, shortTargets);
     if (suggestion === undefined) continue;
     out.push({ path: propertyPath(basePath, key), key, suggestion, level, ...scope });
   }
@@ -207,9 +227,10 @@ export function lintModelsJsonKeys(config: unknown): ModelsJsonKeyTypo[] {
           if (!model) return;
           const modelId = typeof model.id === "string" ? model.id : undefined;
           const modelPath = `${providerPath}.models[${index}]`;
-          lintObject(model, MODELS_JSON_MODEL_DEFINITION_KEYS, modelPath, "model", out, { providerId, modelId });
+          const scope = { providerId, modelId, ...(typeof model.type === "string" ? { modelType: model.type } : {}) };
+          lintObject(model, MODELS_JSON_MODEL_DEFINITION_KEYS, modelPath, "model", out, scope, MODEL_DEFINITION_SHORT_TARGET_KEYS);
           const compat = asRecord(model.compat);
-          if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${modelPath}.compat`, "modelCompat", out, { providerId, modelId });
+          if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${modelPath}.compat`, "modelCompat", out, scope);
         });
       }
       const overrides = asRecord(provider.modelOverrides);
@@ -304,8 +325,10 @@ export function clearModelsJsonLintCacheForTests(): void {
 
 /**
  * Typos that can explain a setting not taking effect for one provider (and
- * optionally one model): root typos, every provider-level typo, and model
- * typos for the matching models[] entry or modelOverrides entry.
+ * optionally one chat model): root typos, every provider-level typo, and model
+ * typos for the matching chat models[] entry or modelOverrides entry. Typos in
+ * Pi 1.11 image/classifier overrides or in same-id image/classifier models[]
+ * entries belong to other models and are left to the doctor list.
  */
 export function selectModelsJsonKeyTyposForTarget(
   typos: readonly ModelsJsonKeyTypo[],
@@ -316,6 +339,8 @@ export function selectModelsJsonKeyTyposForTarget(
     if (typo.level === "root") return true;
     if (providerId === undefined || typo.providerId !== providerId) return false;
     if (typo.level === "provider" || typo.level === "providerCompat") return true;
+    if (typo.level === "imageModelOverride" || typo.level === "classifierModelOverride" || typo.level === "classifierModelOverrideCompat") return false;
+    if ((typo.level === "model" || typo.level === "modelCompat") && !isChatModelEntry({ type: typo.modelType })) return false;
     return modelId !== undefined && typo.modelId === modelId;
   });
 }

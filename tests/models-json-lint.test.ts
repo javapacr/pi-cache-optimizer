@@ -222,6 +222,43 @@ describe("models.json near-miss key lint (issue #30)", () => {
     assert.deepEqual(paths("q"), ['provider', 'providers["q"].modelOveride']);
     assert.deepEqual(paths("other", "a"), ["provider"]);
   });
+
+  test("Pi 1.11: a chat model's hints skip same-id image/classifier overrides and entries; doctor keeps them", () => {
+    const typos = lintModelsJsonKeys({ providers: { openrouter: {
+      models: [
+        { id: "openrouter/auto", promptcache: {} },
+        { id: "openrouter/auto", type: "image", api: "openrouter-images", ouptut: ["image"], compat: { imageInptu: true } },
+        { id: "openrouter/auto", type: "classifier", api: "pi-decision", contextWindw: 1 },
+        { id: "openrouter/auto", type: "chat", compat: { supportsStroe: true } },
+      ],
+      imageModelOverrides: { "openrouter/auto": { ouptut: ["image"] } },
+      classifierModelOverrides: { "openrouter/auto": { contextWindw: 1, compat: { imageInptu: true } } },
+    } } });
+    assert.equal(typos.length, 8, "the full list (doctor) keeps every typo");
+    assert.deepEqual(typos.filter((t) => t.level === "model" || t.level === "modelCompat").map((t) => t.modelType), [undefined, "image", "image", "classifier", "chat"]);
+    assert.deepEqual(
+      selectModelsJsonKeyTyposForTarget(typos, "openrouter", "openrouter/auto").map((t) => t.path),
+      ['providers["openrouter"].models[0].promptcache', 'providers["openrouter"].models[3].compat.supportsStroe'],
+    );
+  });
+
+  test("a misspelled models[] type is hinted; other short keys stay quiet", () => {
+    const typos = lintModelsJsonKeys({ providers: { x: {
+      models: [
+        { id: "a", tpye: "image" },
+        { id: "b", typ: "classifier" },
+        { id: "c", tyep: "image", note: "x", tag: "y", url: "z", kind: "k", time: 1, nam: "n", ap: "q" },
+      ],
+      modelOverrides: { d: { tpye: "image" } },
+      tpye: "x",
+    } } });
+    assert.deepEqual(typos.map((t) => [t.path, t.suggestion]), [
+      ['providers["x"].models[0].tpye', "type"],
+      ['providers["x"].models[1].typ', "type"],
+      ['providers["x"].models[2].tyep', "type"],
+    ]);
+    assert.equal(suggestKnownKey("tpye", MODELS_JSON_MODEL_DEFINITION_KEYS), undefined, "short keys need an explicit short target");
+  });
 });
 
 describe("models.json lint file reads", () => {

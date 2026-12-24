@@ -1,4 +1,4 @@
-import { type PiModel, asRecord, isNonEmptyString } from "./common.ts";
+import { type PiModel, asRecord, isChatModelEntry, isNonEmptyString } from "./common.ts";
 import { parseJsonc } from "./jsonc.ts";
 import { kimiCodeV1BaseUrl, normalizeBaseUrlForComparison, parseOfficialKimiCodeBaseUrl } from "./kimi-code.ts";
 import { isValidModelsConfigForEffectiveCompat } from "./model-identity.ts";
@@ -133,7 +133,9 @@ export function planKimiBaseUrlFix(
     return { error: `models.json has no "${model.provider}" provider entry, so the base URL comes from somewhere else (an extension or Pi's built-in catalog)` };
   }
   const definitions = (Array.isArray(providerRecord.models) ? providerRecord.models : []).map(asRecord);
-  const ownDefinitions = definitions.filter((entry) => entry?.id === model.id);
+  // Pi 1.11 image/classifier entries with the same id are separate models.
+  const chatDefinitions = definitions.filter((entry) => isChatModelEntry(entry));
+  const ownDefinitions = chatDefinitions.filter((entry) => entry?.id === model.id);
   if (ownDefinitions.length > 1) return { error: `models.json defines ${model.provider}/${model.id} more than once` };
 
   let placement: BaseUrlFixPlacement;
@@ -147,6 +149,8 @@ export function planKimiBaseUrlFix(
     // A provider-level baseUrl also feeds custom models without their own.
     // Refuse when one of them is declared on another protocol, since /v1
     // would break it (Anthropic Messages wants the bare /coding path).
+    // This scan deliberately includes Pi 1.11 image/classifier entries: they
+    // inherit the provider baseUrl too, so a non-chat api must refuse here.
     const providerApi = providerRecord.api;
     const conflicting = definitions
       .filter((entry) => entry && entry.baseUrl === undefined)
@@ -163,7 +167,8 @@ export function planKimiBaseUrlFix(
     // anthropic-messages, so a custom openai-completions entry inheriting the
     // provider baseUrl must not drag them onto /coding/v1. Check the live
     // registry; without it, refuse for a custom entry (built-ins unknown).
-    const ownIds = new Set(definitions.map((entry) => entry?.id));
+    // Only custom chat entries replace a built-in chat model of the same id.
+    const ownIds = new Set(chatDefinitions.map((entry) => entry?.id));
     if (registeredModels) {
       const builtInConflicts = registeredModels
         .filter((entry) => entry.provider === model.provider && !ownIds.has(entry.id))
@@ -229,7 +234,7 @@ export function selfCheckKimiBaseUrlFix(originalText: string, plan: KimiBaseUrlF
   if (plan.placement === "provider") {
     providerRecord.baseUrl = plan.before;
   } else {
-    const entry = (Array.isArray(providerRecord.models) ? providerRecord.models : []).map(asRecord).find((item) => item?.id === modelId);
+    const entry = (Array.isArray(providerRecord.models) ? providerRecord.models : []).map(asRecord).find((item) => item?.id === modelId && isChatModelEntry(item));
     if (!entry) return "the model entry disappeared";
     entry.baseUrl = plan.before;
   }
