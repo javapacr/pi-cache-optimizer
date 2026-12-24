@@ -5,6 +5,17 @@ last version Pi recorded for this package under "Extension Updates". Pi records 
 it sees this file, so notes start with the update after that.
 Older history is in the [git log](https://github.com/jiangge/pi-cache-optimizer/commits/master).
 
+## [2.10.14] - 2026-12-24
+
+### Fixed
+
+- Pi 1.11 image and decision (`"type": "image"` / `"classifier"`) `models[]` entries that share a chat model's id no longer stand in for it: compat diagnostics read the chat entry's settings, and `/cache-optimizer fix` (compat, `prompt-cache`, Kimi Code `baseUrl`) writes into the chat entry or `modelOverrides` instead of the image or decision entry.
+- models.json typo hints for a chat model no longer include typos from same-id image or decision entries or from `imageModelOverrides` / `classifierModelOverrides`; doctor still lists them all. A misspelled `type` on a `models[]` entry (e.g. `tpye`) is now hinted.
+
+### Changed
+
+- Validated against Pi 1.11.0. models.json typo hints know the new compat keys (`thinkingConfig`, `requiresToolCallId`), `imageModelOverrides` and `classifierModelOverrides`, and image and decision model entries.
+
 ## [2.10.13] - 2026-12-11
 
 ### Fixed
