@@ -1,4 +1,4 @@
-import { type PiModel, asRecord } from "./common.ts";
+import { type PiModel, asRecord, isChatModelEntry } from "./common.ts";
 import { deriveInnerIndent, findJsonObjectKey, findMatchingBracket, isJsonWhitespace, lineIndentOf, locateModelOverrideInJsonc, parseJsonc, skipJsonWhitespace, stripJsoncComments } from "./jsonc.ts";
 import { isValidModelsConfigForEffectiveCompat } from "./model-identity.ts";
 import { locateModelInJsonc } from "./models-json-fix.ts";
@@ -141,7 +141,7 @@ export function readTargetPromptCache(parsed: unknown, provider: string, modelId
     return asRecord(asRecord(providerRecord.modelOverrides)?.[modelId])?.promptCache;
   }
   const models = Array.isArray(providerRecord.models) ? providerRecord.models : [];
-  const matches = models.filter((entry) => asRecord(entry)?.id === modelId);
+  const matches = models.filter((entry) => asRecord(entry)?.id === modelId && isChatModelEntry(entry));
   return asRecord(matches[matches.length - 1])?.promptCache;
 }
 
@@ -156,7 +156,7 @@ function revertPlanInParsed(parsed: unknown, provider: string, modelId: string, 
   if (!providerRecord) return clone;
   if (plan.placement === "model") {
     const models = Array.isArray(providerRecord.models) ? providerRecord.models : [];
-    const matches = models.filter((entry) => asRecord(entry)?.id === modelId);
+    const matches = models.filter((entry) => asRecord(entry)?.id === modelId && isChatModelEntry(entry));
     const target = asRecord(matches[matches.length - 1]);
     if (target) delete target.promptCache;
     return clone;

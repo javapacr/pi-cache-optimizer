@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { type UnknownRecord, asRecord } from "./common.ts";
+import { type UnknownRecord, asRecord, isChatModelEntry } from "./common.ts";
 import { parseJsonc } from "./jsonc.ts";
 import { MODELS_JSON_PATH } from "./paths.ts";
 
@@ -16,23 +16,28 @@ import { MODELS_JSON_PATH } from "./paths.ts";
  * Known key sets are copied from Pi 1.7.0 (1.4.0 added compat imageInput and sendImageOptInHeader; 1.5.0 changed no keys;
  * 1.5.1 added compat promptCacheKeyMode, requiresNonNullAssistantContent, requiresToolsWithToolHistory and supportsMessageThreads;
  * 1.6.0 changed no keys; 1.6.1 added a Google compat schema whose only key, supportsStrictMode, was already known;
- * 1.7.0 added compat supportsReasoningReplay):
+ * 1.7.0 added compat supportsReasoningReplay; 1.8.0 to 1.10.0 changed no keys; 1.11.0 added compat thinkingConfig and
+ * requiresToolCallId, provider imageModelOverrides and classifierModelOverrides, and image and decision model entries
+ * (`"type": "image" | "classifier"`, image `output`); a models[] entry is linted against the union of the three entry kinds):
  * - @earendil-works/pi-coding-agent dist/core/model-config.js
- *   (ModelsConfigSchema, ProviderConfigSchema, ModelDefinitionSchema, ModelOverrideSchema)
+ *   (ModelsConfigSchema, ProviderConfigSchema, ModelDefinitionSchema, ModelOverrideSchema and the image/decision variants)
  * - @earendil-works/pi-ai dist/providers/compat-schema.js
  *   (ProviderCompatSchema = merged properties of every per-API compat schema)
  */
-export const MODELS_JSON_SCHEMA_SOURCE_VERSION = "1.7.0";
+export const MODELS_JSON_SCHEMA_SOURCE_VERSION = "1.11.0";
 
 export const MODELS_JSON_ROOT_KEYS: readonly string[] = ["$schema", "providers"];
 
 export const MODELS_JSON_PROVIDER_KEYS: readonly string[] = [
   "name", "baseUrl", "apiKey", "api", "oauth", "headers", "compat", "authHeader", "models", "modelOverrides",
+  "imageModelOverrides", "classifierModelOverrides",
 ];
 
 export const MODELS_JSON_MODEL_DEFINITION_KEYS: readonly string[] = [
   "id", "name", "api", "baseUrl", "reasoning", "thinkingLevelMap", "input", "inputLimits", "cost", "promptCache",
   "contextWindow", "maxTokens", "samplingParams", "samplingParamsByThinkingLevel", "headers", "compat",
+  // Pi 1.11.0: entry kind, and the image entry's output modalities.
+  "type", "output",
 ];
 
 export const MODELS_JSON_MODEL_OVERRIDE_KEYS: readonly string[] = [
@@ -40,20 +45,30 @@ export const MODELS_JSON_MODEL_OVERRIDE_KEYS: readonly string[] = [
   "contextWindow", "maxTokens", "samplingParams", "samplingParamsByThinkingLevel", "headers", "compat",
 ];
 
-/** Object.keys(ProviderCompatSchema.properties) in Pi 1.7.0, sorted. */
+/** imageModelOverrides entries (Pi 1.11.0). */
+export const MODELS_JSON_IMAGE_MODEL_OVERRIDE_KEYS: readonly string[] = [
+  "name", "input", "inputLimits", "cost", "headers", "output",
+];
+
+/** classifierModelOverrides entries (Pi 1.11.0). Their compat is a subset of the compat keys below. */
+export const MODELS_JSON_CLASSIFIER_MODEL_OVERRIDE_KEYS: readonly string[] = [
+  "name", "input", "inputLimits", "cost", "headers", "contextWindow", "compat",
+];
+
+/** Object.keys(ProviderCompatSchema.properties) in Pi 1.11.0, sorted. */
 export const MODELS_JSON_COMPAT_KEYS: readonly string[] = [
   "allowEmptySignature", "allowedFallbackModels", "cacheControlFormat", "chatTemplateArgs", "chatTemplateKwargs",
   "forceAdaptiveThinking", "imageInput", "maxTokensField", "openRouterRouting", "promptCacheKeyMode",
   "requiresAssistantAfterToolResult", "requiresNonNullAssistantContent",
   "requiresReasoningContentOnAssistantMessages", "requiresThinkingAsText", "requiresToolResultName",
-  "requiresToolsWithToolHistory", "sendImageOptInHeader", "sendSessionAffinityHeaders", "sessionAffinityFormat",
+  "requiresToolCallId", "requiresToolsWithToolHistory", "sendImageOptInHeader", "sendSessionAffinityHeaders", "sessionAffinityFormat",
   "supportsAdditionalTools", "supportsCacheControlOnTools", "supportsDeveloperRole",
   "supportsEagerToolInputStreaming", "supportsExplicitPromptCacheMode", "supportsFinishReason",
   "supportsLongCacheRetention", "supportsMaxOutputTokens", "supportsMessageThreads", "supportsMidConvoEffort",
   "supportsMidConvoSystemMessages", "supportsMidConvoToolAdditions", "supportsMidConvoToolChanges",
   "supportsOpenAIGrammarTools", "supportsReasoningEffort", "supportsReasoningReplay", "supportsStore", "supportsStrictMode",
   "supportsStrictTools", "supportsTemperature", "supportsThinkingTokenBudget", "supportsToolSearch",
-  "supportsUsageInStreaming", "thinkingFormat", "thinkingTokenBudgetField", "vercelGatewayRouting", "vllmPriority",
+  "supportsUsageInStreaming", "thinkingConfig", "thinkingFormat", "thinkingTokenBudgetField", "vercelGatewayRouting", "vllmPriority",
   "zaiToolStream",
 ];
 
@@ -64,7 +79,10 @@ export type ModelsJsonKeyLevel =
   | "model"
   | "modelCompat"
   | "modelOverride"
-  | "modelOverrideCompat";
+  | "modelOverrideCompat"
+  | "imageModelOverride"
+  | "classifierModelOverride"
+  | "classifierModelOverrideCompat";
 
 export interface ModelsJsonKeyTypo {
   /** Display path, e.g. `providers["opencode-go"].model0verrides`. */
@@ -77,6 +95,8 @@ export interface ModelsJsonKeyTypo {
   providerId?: string;
   /** models[].id or the modelOverrides entry name, for model-scoped levels. */
   modelId?: string;
+  /** The models[] entry's `type` (Pi 1.11: "chat", "image" or "classifier") when it is a string; omitted means chat. */
+  modelType?: string;
 }
 
 /** Lowercase, read 0 as o and 1 as l, drop `-` and `_`. */
@@ -114,18 +134,35 @@ export function damerauLevenshtein(a: string, b: string, max = Number.POSITIVE_I
 
 const MAX_TYPO_DISTANCE = 2;
 const MIN_DISTANCE_KEY_LENGTH = 6;
+const MIN_SHORT_TARGET_KEY_LENGTH = 3;
+
+/**
+ * Short known keys that still get a distance-1 near-miss check below
+ * MIN_DISTANCE_KEY_LENGTH, per level. Only a models[] entry's `type` is
+ * listed: a misspelled `type` (e.g. `tpye`) silently turns an image or
+ * decision entry into a chat model when it has no `api` of its own. Other
+ * short keys (id, name, api, cost) stay exact-or-normalized only, so short
+ * personal annotations never produce noise.
+ */
+const MODEL_DEFINITION_SHORT_TARGET_KEYS: readonly string[] = ["type"];
 
 /**
  * Return the known key `key` most likely meant, or undefined when it is an
- * exact known key or does not resemble one closely enough.
+ * exact known key or does not resemble one closely enough. `shortTargets`
+ * are known keys that short keys (3 to 5 characters) may also match at
+ * distance 1.
  */
-export function suggestKnownKey(key: string, known: readonly string[]): string | undefined {
+export function suggestKnownKey(key: string, known: readonly string[], shortTargets: readonly string[] = []): string | undefined {
   if (known.includes(key)) return undefined;
   const normalized = normalizeModelsJsonKey(key);
   for (const candidate of known) {
     if (normalizeModelsJsonKey(candidate) === normalized) return candidate;
   }
-  if (key.length < MIN_DISTANCE_KEY_LENGTH) return undefined;
+  if (key.length < MIN_DISTANCE_KEY_LENGTH) {
+    if (key.length < MIN_SHORT_TARGET_KEY_LENGTH) return undefined;
+    const lowered = key.toLowerCase();
+    return shortTargets.find((candidate) => known.includes(candidate) && damerauLevenshtein(lowered, candidate.toLowerCase(), 1) <= 1);
+  }
   let best: string | undefined;
   let bestDistance = MAX_TYPO_DISTANCE + 1;
   const lowered = key.toLowerCase();
@@ -153,10 +190,11 @@ function lintObject(
   basePath: string,
   level: ModelsJsonKeyLevel,
   out: ModelsJsonKeyTypo[],
-  scope: { providerId?: string; modelId?: string },
+  scope: { providerId?: string; modelId?: string; modelType?: string },
+  shortTargets: readonly string[] = [],
 ): void {
   for (const key of Object.keys(record)) {
-    const suggestion = suggestKnownKey(key, known);
+    const suggestion = suggestKnownKey(key, known, shortTargets);
     if (suggestion === undefined) continue;
     out.push({ path: propertyPath(basePath, key), key, suggestion, level, ...scope });
   }
@@ -189,9 +227,10 @@ export function lintModelsJsonKeys(config: unknown): ModelsJsonKeyTypo[] {
           if (!model) return;
           const modelId = typeof model.id === "string" ? model.id : undefined;
           const modelPath = `${providerPath}.models[${index}]`;
-          lintObject(model, MODELS_JSON_MODEL_DEFINITION_KEYS, modelPath, "model", out, { providerId, modelId });
+          const scope = { providerId, modelId, ...(typeof model.type === "string" ? { modelType: model.type } : {}) };
+          lintObject(model, MODELS_JSON_MODEL_DEFINITION_KEYS, modelPath, "model", out, scope, MODEL_DEFINITION_SHORT_TARGET_KEYS);
           const compat = asRecord(model.compat);
-          if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${modelPath}.compat`, "modelCompat", out, { providerId, modelId });
+          if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${modelPath}.compat`, "modelCompat", out, scope);
         });
       }
       const overrides = asRecord(provider.modelOverrides);
@@ -203,6 +242,26 @@ export function lintModelsJsonKeys(config: unknown): ModelsJsonKeyTypo[] {
           lintObject(override, MODELS_JSON_MODEL_OVERRIDE_KEYS, overridePath, "modelOverride", out, { providerId, modelId });
           const compat = asRecord(override.compat);
           if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${overridePath}.compat`, "modelOverrideCompat", out, { providerId, modelId });
+        }
+      }
+      const imageOverrides = asRecord(provider.imageModelOverrides);
+      if (imageOverrides) {
+        for (const [modelId, overrideValue] of Object.entries(imageOverrides)) {
+          const override = asRecord(overrideValue);
+          if (!override) continue;
+          const overridePath = `${providerPath}.imageModelOverrides[${JSON.stringify(modelId)}]`;
+          lintObject(override, MODELS_JSON_IMAGE_MODEL_OVERRIDE_KEYS, overridePath, "imageModelOverride", out, { providerId, modelId });
+        }
+      }
+      const classifierOverrides = asRecord(provider.classifierModelOverrides);
+      if (classifierOverrides) {
+        for (const [modelId, overrideValue] of Object.entries(classifierOverrides)) {
+          const override = asRecord(overrideValue);
+          if (!override) continue;
+          const overridePath = `${providerPath}.classifierModelOverrides[${JSON.stringify(modelId)}]`;
+          lintObject(override, MODELS_JSON_CLASSIFIER_MODEL_OVERRIDE_KEYS, overridePath, "classifierModelOverride", out, { providerId, modelId });
+          const compat = asRecord(override.compat);
+          if (compat) lintObject(compat, MODELS_JSON_COMPAT_KEYS, `${overridePath}.compat`, "classifierModelOverrideCompat", out, { providerId, modelId });
         }
       }
     }
@@ -266,8 +325,10 @@ export function clearModelsJsonLintCacheForTests(): void {
 
 /**
  * Typos that can explain a setting not taking effect for one provider (and
- * optionally one model): root typos, every provider-level typo, and model
- * typos for the matching models[] entry or modelOverrides entry.
+ * optionally one chat model): root typos, every provider-level typo, and model
+ * typos for the matching chat models[] entry or modelOverrides entry. Typos in
+ * Pi 1.11 image/classifier overrides or in same-id image/classifier models[]
+ * entries belong to other models and are left to the doctor list.
  */
 export function selectModelsJsonKeyTyposForTarget(
   typos: readonly ModelsJsonKeyTypo[],
@@ -278,6 +339,8 @@ export function selectModelsJsonKeyTyposForTarget(
     if (typo.level === "root") return true;
     if (providerId === undefined || typo.providerId !== providerId) return false;
     if (typo.level === "provider" || typo.level === "providerCompat") return true;
+    if (typo.level === "imageModelOverride" || typo.level === "classifierModelOverride" || typo.level === "classifierModelOverrideCompat") return false;
+    if ((typo.level === "model" || typo.level === "modelCompat") && !isChatModelEntry({ type: typo.modelType })) return false;
     return modelId !== undefined && typo.modelId === modelId;
   });
 }

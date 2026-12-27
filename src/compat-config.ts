@@ -1,4 +1,4 @@
-import { type PiModel, type UnknownRecord, asRecord } from "./common.ts";
+import { type PiModel, type UnknownRecord, asRecord, isChatModelEntry } from "./common.ts";
 
 export type CacheCompat = {
   supportsStore?: boolean;
@@ -41,9 +41,11 @@ export function findLastExactModelDefinition(
   // Pi's provider composer processes definitions in array order. If a malformed
   // or hand-edited config repeats an id, the last definition replaces earlier
   // definitions, so effective resolution must use the same deterministic rule.
+  // Pi 1.11 image/classifier entries are separate models even with the same
+  // id, so only chat entries count.
   for (let index = models.length - 1; index >= 0; index--) {
     const candidate = asRecord(models[index]);
-    if (candidate?.id === modelId) return candidate;
+    if (candidate?.id === modelId && isChatModelEntry(candidate)) return candidate;
   }
   return undefined;
 }

@@ -7,6 +7,8 @@ import { pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
 
 import {
+  MODELS_JSON_CLASSIFIER_MODEL_OVERRIDE_KEYS,
+  MODELS_JSON_IMAGE_MODEL_OVERRIDE_KEYS,
   MODELS_JSON_COMPAT_KEYS,
   MODELS_JSON_MODEL_DEFINITION_KEYS,
   MODELS_JSON_MODEL_OVERRIDE_KEYS,
@@ -44,11 +46,45 @@ describe("models.json near-miss key lint (issue #30)", () => {
       ? Object.values(root.providers.patternProperties)[0] as any
       : root.providers.additionalProperties;
     assert.deepEqual([...MODELS_JSON_PROVIDER_KEYS].sort(), Object.keys(provider.properties).sort());
-    assert.deepEqual([...MODELS_JSON_MODEL_DEFINITION_KEYS].sort(), Object.keys(provider.properties.models.items.properties).sort());
+    // Pi 1.11.0+: models[] items are an anyOf of chat, image and decision entries; lint takes their union.
+    const items = provider.properties.models.items;
+    const entryKeys = new Set<string>((items.anyOf ?? [items]).flatMap((variant: any) => Object.keys(variant.properties)));
+    assert.deepEqual([...MODELS_JSON_MODEL_DEFINITION_KEYS].sort(), [...entryKeys].sort());
     const override = provider.properties.modelOverrides.patternProperties
       ? Object.values(provider.properties.modelOverrides.patternProperties)[0] as any
       : provider.properties.modelOverrides.additionalProperties;
     assert.deepEqual([...MODELS_JSON_MODEL_OVERRIDE_KEYS].sort(), Object.keys(override.properties).sort());
+    const entryOf = (key: string) => Object.values(provider.properties[key].patternProperties)[0] as any;
+    assert.deepEqual([...MODELS_JSON_IMAGE_MODEL_OVERRIDE_KEYS].sort(), Object.keys(entryOf("imageModelOverrides").properties).sort());
+    const classifier = entryOf("classifierModelOverrides");
+    assert.deepEqual([...MODELS_JSON_CLASSIFIER_MODEL_OVERRIDE_KEYS].sort(), Object.keys(classifier.properties).sort());
+    for (const key of Object.keys(classifier.properties.compat.properties)) assert.ok(MODELS_JSON_COMPAT_KEYS.includes(key), key);
+  });
+
+  test("Pi 1.11 image and decision entries: new keys are clean, typos in their overrides are hinted", () => {
+    const clean = lintModelsJsonKeys({ providers: { x: {
+      api: "openai-completions",
+      compat: { thinkingConfig: "level", requiresToolCallId: true },
+      models: [
+        { id: "chat", type: "chat" },
+        { id: "img", type: "image", api: "openrouter-images", output: ["image"] },
+        { id: "cls", type: "classifier", api: "pi-decision", compat: { imageInput: true } },
+      ],
+      imageModelOverrides: { img: { output: ["image"], cost: { input: 1 } } },
+      classifierModelOverrides: { cls: { contextWindow: 1000, compat: { sendImageOptInHeader: true } } },
+    } } });
+    assert.deepEqual(clean, []);
+    const typos = lintModelsJsonKeys({ providers: { x: {
+      imageModelOverides: {},
+      imageModelOverrides: { img: { ouptut: ["image"] } },
+      classifierModelOverrides: { cls: { contextWindw: 1, compat: { imageInptu: true } } },
+    } } });
+    assert.deepEqual(typos.map((t) => [t.level, t.key, t.suggestion]), [
+      ["provider", "imageModelOverides", "imageModelOverrides"],
+      ["imageModelOverride", "ouptut", "output"],
+      ["classifierModelOverride", "contextWindw", "contextWindow"],
+      ["classifierModelOverrideCompat", "imageInptu", "imageInput"],
+    ]);
   });
 
   test("normalization and distance helpers", () => {
@@ -185,6 +221,43 @@ describe("models.json near-miss key lint (issue #30)", () => {
     assert.deepEqual(paths("p", "b"), ['provider', 'providers["p"].compat.supportsStroe', 'providers["p"].model0verrides', 'providers["p"].modelOverrides["b"].compat.sendSessionAfinityHeaders'].sort());
     assert.deepEqual(paths("q"), ['provider', 'providers["q"].modelOveride']);
     assert.deepEqual(paths("other", "a"), ["provider"]);
+  });
+
+  test("Pi 1.11: a chat model's hints skip same-id image/classifier overrides and entries; doctor keeps them", () => {
+    const typos = lintModelsJsonKeys({ providers: { openrouter: {
+      models: [
+        { id: "openrouter/auto", promptcache: {} },
+        { id: "openrouter/auto", type: "image", api: "openrouter-images", ouptut: ["image"], compat: { imageInptu: true } },
+        { id: "openrouter/auto", type: "classifier", api: "pi-decision", contextWindw: 1 },
+        { id: "openrouter/auto", type: "chat", compat: { supportsStroe: true } },
+      ],
+      imageModelOverrides: { "openrouter/auto": { ouptut: ["image"] } },
+      classifierModelOverrides: { "openrouter/auto": { contextWindw: 1, compat: { imageInptu: true } } },
+    } } });
+    assert.equal(typos.length, 8, "the full list (doctor) keeps every typo");
+    assert.deepEqual(typos.filter((t) => t.level === "model" || t.level === "modelCompat").map((t) => t.modelType), [undefined, "image", "image", "classifier", "chat"]);
+    assert.deepEqual(
+      selectModelsJsonKeyTyposForTarget(typos, "openrouter", "openrouter/auto").map((t) => t.path),
+      ['providers["openrouter"].models[0].promptcache', 'providers["openrouter"].models[3].compat.supportsStroe'],
+    );
+  });
+
+  test("a misspelled models[] type is hinted; other short keys stay quiet", () => {
+    const typos = lintModelsJsonKeys({ providers: { x: {
+      models: [
+        { id: "a", tpye: "image" },
+        { id: "b", typ: "classifier" },
+        { id: "c", tyep: "image", note: "x", tag: "y", url: "z", kind: "k", time: 1, nam: "n", ap: "q" },
+      ],
+      modelOverrides: { d: { tpye: "image" } },
+      tpye: "x",
+    } } });
+    assert.deepEqual(typos.map((t) => [t.path, t.suggestion]), [
+      ['providers["x"].models[0].tpye', "type"],
+      ['providers["x"].models[1].typ', "type"],
+      ['providers["x"].models[2].tyep', "type"],
+    ]);
+    assert.equal(suggestKnownKey("tpye", MODELS_JSON_MODEL_DEFINITION_KEYS), undefined, "short keys need an explicit short target");
   });
 });
 

@@ -10,7 +10,7 @@ per-model switch for it. A 1-hour cache write costs 2× the base input price, ag
 or bursty sessions pay more. Upstream forces `long` for Bedrock before every request, overwriting any value Pi
 started with. Its only way out is `/cache-optimizer disable`, which turns every other feature off too.
 
-Last checked against upstream 2.10.13 and Pi 1.9.1. The `bedrock:` test in `tests/fork-retention.test.ts` asserts
+Last checked against upstream 2.10.14 and Pi 1.11.0. The `bedrock:` test in `tests/fork-retention.test.ts` asserts
 that upstream still behaves this way, so a sync that makes the fork unnecessary fails there. **If upstream gains a
 retention setting, move to it and retire the fork.**
 

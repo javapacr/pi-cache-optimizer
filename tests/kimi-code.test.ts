@@ -181,6 +181,18 @@ describe("planKimiBaseUrlFix", () => {
     });
   });
 
+  test("Pi 1.11: a same-id image entry is neither the target nor a duplicate, but still blocks a shared provider baseUrl", () => {
+    const text = `{"providers":{"kimi-coding":{"baseUrl":"https://api.kimi.com/coding/v1","models":[{"id":"k3","baseUrl":"https://api.kimi.ai/coding"},{"id":"k3","type":"image","api":"openrouter-images","baseUrl":"https://img.invalid"}]}}}`;
+    const plan = planKimiBaseUrlFix(text, kimi({ baseUrl: "https://api.kimi.ai/coding" }));
+    assert.ok(!("error" in plan), JSON.stringify(plan));
+    assert.equal(plan.placement, "model");
+    const parsed = parseJsonc(plan.modifiedText) as { providers: Record<string, { models: Array<{ baseUrl: string }> }> };
+    assert.deepEqual(parsed.providers["kimi-coding"].models.map((entry) => entry.baseUrl), ["https://api.kimi.ai/coding/v1", "https://img.invalid"]);
+    const shared = `{"providers":{"kimi-coding":{"baseUrl":"https://api.kimi.com/coding","models":[{"id":"k3","type":"image","api":"openrouter-images"}]}}}`;
+    const refused = planKimiBaseUrlFix(shared, model, [model]);
+    assert.ok("error" in refused && /another API \(k3\)/.test(refused.error), JSON.stringify(refused));
+  });
+
   test("refuses when the live base URL comes from somewhere else", () => {
     const text = `{"providers":{"kimi-coding":{"baseUrl":"https://api.kimi.ai/coding"}}}`;
     assert.ok("error" in planKimiBaseUrlFix(text, model));

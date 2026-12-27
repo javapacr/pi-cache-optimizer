@@ -3,7 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { type FileIdentity, atomicReplaceTextFilePreservingMode, atomicRestoreFileFromBackup, backupTimestamp, hashText, readRegularTextFile, sameFileIdentity, uniqueTempPath, validateAtomicTarget, withModelsJsonTransactionLock, writeFileExclusiveDurable } from "./atomic-fs.ts";
-import { LOG_PREFIX, type PiModel, asRecord, getErrorCode } from "./common.ts";
+import { LOG_PREFIX, type PiModel, asRecord, getErrorCode, isChatModelEntry } from "./common.ts";
 import { findLastExactModelDefinition, resolveEffectiveCompatFromConfig } from "./compat-config.ts";
 import { type FixReceiptCompatChange, type FixReceiptPlacement, type ModelsJsonFixReceiptV1, type PromptCacheLifetimes, RECEIPT_COMPAT_KEYS, type ReceiptScalar, type ReceiptScalarState, isReceiptTimestamp, isValidPromptCacheLifetimes, samePromptCacheLifetimes, isSafeReceiptText, isSha256 } from "./fix-types.ts";
 import { type JsonPropertyEdit, type ModelNodeLocation, deepEqualIgnoringKeys, deriveInnerIndent, findExistingCompatKeysInJsonc, findJsonObjectKey, findMatchingBracket, isJsonWhitespace, lineIndentOf, locateJsonPropertyValueSpan, locateModelOverrideInJsonc, locateProviderCompatInJsonc, parseJsonc, readJsonStringLiteral, skipJsonValue, skipJsonWhitespace, stripJsoncComments } from "./jsonc.ts";
@@ -188,6 +188,22 @@ export function locateModelInJsonc(
       }
     }
 
+    // Pi 1.11 matches models[] entries by (type, id); an omitted type is
+    // "chat". Image/classifier entries are other models, so they neither
+    // count as siblings nor serve as the target. An unreadable type is
+    // ambiguous, like an unreadable id, and is refused.
+    const typeKey = findJsonObjectKey(clean, elementBrace, "type");
+    if (typeKey?.count && typeKey.count > 1) return undefined;
+    if (typeKey && typeKey.keyStart < elementEnd) {
+      const typeValueStart = skipJsonWhitespace(clean, typeKey.valueStart);
+      const typeLiteral = readJsonStringLiteral(clean, typeValueStart);
+      if (!typeLiteral || typeLiteral.end > elementEnd) return undefined;
+      if (!isChatModelEntry({ type: typeLiteral.value })) {
+        modelsScan = elementEnd + 1;
+        continue;
+      }
+    }
+
     if (elementId !== undefined) {
       allModelIds.push(elementId);
     }
@@ -327,7 +343,17 @@ export function analyzeModelsJsonForMissingEntry(
       const idStart = skipJsonWhitespace(clean, idKey.valueStart);
       const idLiteral = readJsonStringLiteral(clean, idStart);
       if (!idLiteral || idLiteral.end > elementEnd) return undefined;
-      if (idLiteral.value === modelId) {
+      // A same-id Pi 1.11 image/classifier entry is another model, not the
+      // missing chat entry; an unreadable type is refused as ambiguous.
+      const typeKey = findJsonObjectKey(clean, modelScan, "type");
+      if (typeKey?.count && typeKey.count > 1) return undefined;
+      let isChatEntry = true;
+      if (typeKey && typeKey.keyStart < elementEnd) {
+        const typeLiteral = readJsonStringLiteral(clean, skipJsonWhitespace(clean, typeKey.valueStart));
+        if (!typeLiteral || typeLiteral.end > elementEnd) return undefined;
+        isChatEntry = isChatModelEntry({ type: typeLiteral.value });
+      }
+      if (isChatEntry && idLiteral.value === modelId) {
         targetFound = true;
         const compatKey = findJsonObjectKey(clean, modelScan, "compat");
         if (compatKey?.count && compatKey.count > 1) return undefined;
@@ -662,7 +688,7 @@ export function selfCheckMissingEntryInsertion(
     if (!provider) return `Modified file: provider "${providerLabel}" not found`;
     const models = provider.models;
     const targetModel = Array.isArray(models)
-      ? models.find((m: unknown) => asRecord(m)?.id === modelId)
+      ? models.find((m: unknown) => asRecord(m)?.id === modelId && isChatModelEntry(m))
       : undefined;
     const targetOverride = asRecord(asRecord(provider.modelOverrides)?.[modelId]);
     if (!targetModel && !targetOverride) {
@@ -740,7 +766,7 @@ export function selfCheckMissingEntryInsertion(
         return `Modified file: provider "${providerLabel}".models missing during structure validation`;
       }
       normalizedProvider.models = normalizedModels.filter(
-        (entry: unknown) => asRecord(entry)?.id !== modelId,
+        (entry: unknown) => asRecord(entry)?.id !== modelId || !isChatModelEntry(entry),
       );
       if (!Array.isArray(origModels)) delete normalizedProvider.models;
     }
@@ -1083,7 +1109,7 @@ export function selfCheckFix(
     }
 
     // Step 4: Find and validate target model
-    const targetModel = models.find((m: Record<string, unknown>) => m.id === modelId);
+    const targetModel = models.find((m: Record<string, unknown>) => asRecord(m)?.id === modelId && isChatModelEntry(m));
     if (!targetModel || typeof targetModel !== 'object') {
       return `Modified file: model "${modelId}" not found in provider`;
     }
@@ -1094,7 +1120,7 @@ export function selfCheckFix(
     const origProviders = asRecord(asRecord(origParsed)?.providers);
     const origProvider = asRecord(origProviders?.[providerLabel]);
     const origModels = Array.isArray(origProvider?.models) ? origProvider.models : undefined;
-    const origTargetModel = origModels?.find((m: unknown) => asRecord(m)?.id === modelId);
+    const origTargetModel = origModels?.find((m: unknown) => asRecord(m)?.id === modelId && isChatModelEntry(m));
     const origTargetModelRecord = asRecord(origTargetModel);
     if (!origProvider || !origTargetModelRecord) {
       return `Original file: provider/model "${providerLabel}/${modelId}" not found`;
