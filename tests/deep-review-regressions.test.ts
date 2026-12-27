@@ -6,7 +6,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createJiti } from "jiti";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { derivePromptCacheKey } from "../src/request-payload.ts";
+import { clampPromptCacheKey, derivePromptCacheKey } from "../src/request-payload.ts";
+
+test("long prompt cache keys retain input distinctions", () => {
+  const first = clampPromptCacheKey("a".repeat(64) + "-one");
+  const second = clampPromptCacheKey("a".repeat(64) + "-two");
+  assert.notEqual(first, second);
+  assert.equal(first?.length, 64);
+  assert.equal(second?.length, 64);
+});
 
 function model(id = "gpt-a", provider = "proxy", baseUrl = "https://example.invalid/v1") {
   return {
@@ -99,6 +107,51 @@ async function loadHarness(dir: string, sessionId = "fixture-review-session") {
 function assistant(provider: string, id: string, input = 100, responseModel?: string) {
   return { role: "assistant", provider, model: id, ...(responseModel ? { responseModel } : {}), api: "openai-completions", stopReason: "stop", usage: { input, output: 1, cacheRead: 0, cacheWrite: 0 } };
 }
+
+test("zero-input usage is unknown, while a measured cache miss still counts", async () => {
+  await withExtension(async (h) => {
+    const empty = assistant("proxy", "gpt-a", 0);
+    await h.hook("message_end", { message: empty });
+    await h.command("doctor");
+    assert.match(h.notices.at(-1) ?? "", /1\/1 recent responses had missing\/empty usage/);
+
+    const hit = assistant("proxy", "gpt-a", 0);
+    hit.usage.cacheRead = 80;
+    await h.hook("message_end", { message: hit });
+    await h.hook("message_end", { message: assistant("proxy", "gpt-a", 20) });
+    const stats = (await h.persistedModels())["proxy/gpt-a"].stats;
+    assert.deepEqual([stats.hitRequests, stats.totalRequests, stats.cachedInputTokens, stats.totalInputTokens], [1, 2, 80, 100]);
+    const unknown = { timestamp: 0, hit: false, cachedInputTokens: 0, cacheWriteInputTokens: 0, totalInputTokens: 0, missingUsageFields: true };
+    assert.match(h.I.formatRecentTrendSummary([unknown], 10), /N\/A hits.*1 missing usage/);
+    assert.match(h.I.formatRecentTrendSummary([unknown, { ...unknown, hit: true, cachedInputTokens: 80, totalInputTokens: 80, missingUsageFields: false }], 10), /1\/1 hits.*1 missing usage/);
+  });
+});
+
+test("raw OpenAI usage with prompt_tokens 0 next to cached tokens is a measured hit (L1)", async () => {
+  await withExtension(async (h) => {
+    // No Pi-normalized fields: only the provider's raw usage (a custom/foreign provider).
+    const raw = { role: "assistant", provider: "proxy", model: "gpt-a", api: "openai-completions", stopReason: "stop",
+      usage: { prompt_tokens: 0, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 80 } } };
+    await h.hook("message_end", { message: raw });
+    await h.command("doctor");
+    assert.doesNotMatch(h.notices.at(-1) ?? "", /recent responses had missing\/empty usage/);
+    const stats = (await h.persistedModels())["proxy/gpt-a"].stats;
+    assert.deepEqual([stats.hitRequests, stats.totalRequests, stats.cachedInputTokens], [1, 1, 80]);
+    assert.ok(stats.totalInputTokens >= 80, `totalInputTokens ${stats.totalInputTokens}`);
+  });
+});
+
+test("raw usage normalizers never report fewer prompt tokens than cached tokens (L1)", async () => {
+  const usage = await import("../src/usage.ts");
+  const msg = (u: Record<string, unknown>) => ({ role: "assistant", usage: u });
+  assert.deepEqual(usage.getOpenAIRawUsage(msg({ prompt_tokens: 0, prompt_tokens_details: { cached_tokens: 80 } })), { cacheRead: 80, cacheWrite: 0, totalInput: 80 });
+  assert.deepEqual(usage.getOpenAIRawUsage(msg({ prompt_tokens: 50, prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 } }))?.totalInput, 90);
+  assert.deepEqual(usage.getOpenAIRawUsage(msg({ prompt_tokens: 200, prompt_tokens_details: { cached_tokens: 80 } })), { cacheRead: 80, cacheWrite: 0, totalInput: 200 });
+  assert.deepEqual(usage.getDeepSeekRawUsage(msg({ prompt_tokens: 10, prompt_cache_hit_tokens: 64, prompt_cache_miss_tokens: 0 })), { cacheRead: 64, cacheWrite: 0, totalInput: 64 });
+  assert.deepEqual(usage.getDeepSeekRawUsage(msg({ prompt_tokens: 100, prompt_cache_hit_tokens: 64 })), { cacheRead: 64, cacheWrite: 0, totalInput: 100 });
+  assert.deepEqual(usage.getGeminiRawUsage({ role: "assistant", usageMetadata: { promptTokenCount: 0, cachedContentTokenCount: 32 } }), { cacheRead: 32, cacheWrite: 0, totalInput: 32 });
+  assert.deepEqual(usage.getGeminiRawUsage({ role: "assistant", usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 32 } }), { cacheRead: 32, cacheWrite: 0, totalInput: 100 });
+});
 
 test("session footer retains yesterday across reload while daily commands stay daily", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 8, 20, 12).getTime() });

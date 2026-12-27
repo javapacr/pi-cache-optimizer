@@ -5,27 +5,35 @@ import { backupTimestamp, hashText, readRegularTextFile } from "./atomic-fs.ts";
 import { choosePromptCacheLifetimes, planPromptCacheFix, validateWrittenPromptCacheFix } from "./prompt-cache-fix.ts";
 import { buildKimiBaseUrlDoctorLines, diagnoseKimiCodeBaseUrl, planKimiBaseUrlFix, validateWrittenKimiBaseUrlFix } from "./kimi-base-url-fix.ts";
 import { FEATURE_COMMAND_MAP } from "./command-completion.ts";
-import { type PiModel, asRecord } from "./common.ts";
+import { type PiModel, asRecord, formatErrorForUser } from "./common.ts";
 import { describeMissingCacheCompatForModel, getModelsJsonDisplayPath, isAdaptiveThinkingCompatApplicable } from "./compat-advice.ts";
 import { resolveEffectiveCompatFromConfig } from "./compat-config.ts";
-import { isZeroPriceWarmingEnabled, FOOTER_MODE_ENV, type FooterStatsMode, applyPersistedCacheRetention, formatCacheRetentionSetting, formatOptimizerRuntimeMode, formatPersistentFeatureConfig, isRuntimeOptimizerEnabled, persistedFooterStatsMode, readPersistedCacheOptimizerConfig, resetPersistedFeatures, resolveFooterStatsMode, setPersistedCacheOptimizerConfig, setRuntimeOptimizerEnabled, writePersistedFeature, writePersistedFooterMode, writePersistedRetention } from "./config.ts";
+import { isZeroPriceWarmingEnabled, FOOTER_MODE_ENV, type FooterStatsMode, formatOptimizerRuntimeMode, formatPersistentFeatureConfig, persistedFooterStatsMode, readPersistedCacheOptimizerConfig, resetPersistedFeatures, resolveFooterStatsMode, setPersistedCacheOptimizerConfig, setRuntimeOptimizerEnabled, writePersistedFeature, writePersistedFooterMode } from "./config.ts";
 import { buildCompatDiagnosis, buildDoctorDiagnosis, buildLowHitDiagnosis, getCompatCheckNotApplicableLines, isCompatCheckApplicable, isDeepSeekCompatCheckApplicable, isPromptCacheKeyUnsupportedApplicable } from "./diagnostics.ts";
 import { locateModelOverrideInJsonc, parseJsonc } from "./jsonc.ts";
 import { invalidateModelsConfigCache, isValidModelsConfigForEffectiveCompat, modelKey } from "./model-identity.ts";
 import { analyzeModelsJsonForMissingEntry, applyModelsJsonFixTransaction, chooseFixPlacement, composeFixInsertion, composeModelOverrideInsertion, composeProviderAffinityInsertion, createBaseUrlFixReceipt, createModelsJsonFixReceipt, createPromptCacheFixReceipt, formatCompatKeysForInsertion, formatMissingEntryManualSnippet, isActionableModelsJsonFixReceipt, locateModelInJsonc, markModelsJsonFixReceiptRolledBack, prepareModelsJsonRollback, readModelsJsonFixReceipt, readModelsJsonFixReceiptSnapshot, resolveExplicitCompatValue, selfCheckFix, selfCheckMissingEntryInsertion, validateModelsJsonRollback, writeModelsJsonFixReceipt } from "./models-json-fix.ts";
 import { MODELS_JSON_PATH } from "./paths.ts";
+import { isPiVersionAtLeast } from "./cache-warming.ts";
+import { HOST_PI_VERSION } from "./host-pi.ts";
 import { buildModelsJsonLintDoctorLines, buildModelsJsonTypoHintLines } from "./models-json-lint.ts";
 import { applyPromptCacheKeyConfigFix, isActionablePromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceiptSnapshot, rollbackPromptCacheKeyConfig } from "./prompt-cache-key-config.ts";
-import { getEffectiveCompatValueSource, isPromptCacheKeyOmittedForModel } from "./request-payload.ts";
+import { getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyDisabledInModelsJson, isPromptCacheKeyOmittedForModel } from "./request-payload.ts";
 import { describeNativeVirtualRouteNote, resolveRouteModel } from "./routing.ts";
 import { buildAllStatsOutput, buildContributorsStatsOutput, buildSessionStatsOutput } from "./stats-report.ts";
 import { type FixSuggestion } from "./fix-types.ts";
 import { type ProviderRequestState } from "./request-state.ts";
 import { type CacheStats, type ShardAggregate } from "./stats-store.ts";
 import { type CacheUsageSample } from "./stats-report.ts";
-import { describeSkillCompressionOutcome } from "./prompt-rewrite.ts";
-import { CACHE_RETENTION_MODES, describePromptCacheRetentionDecision, getLastPromptCacheRetentionDecision, LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_ENV, RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, parseCacheRetentionMode } from "./retention.ts";
-import { buildCacheWarmingDiagnosis, type CacheWarmingMode } from "./cache-warming.ts";
+import { describeOverviewStripOutcome, describeSkillCompressionOutcome } from "./prompt-rewrite.ts";
+import { describePromptCacheRetentionDecision, getLastPromptCacheRetentionDecision, LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_ENV } from "./retention.ts";
+import { buildCacheWarmingDiagnosis, type CacheWarmingSetting } from "./cache-warming.ts";
+import { RETENTION_MENU_ITEM, retentionDoctorLine, runRetentionCommand, selectRetentionMode } from "./fork-retention-command.ts";
+import { type WarmingTierInfo, describeCacheRetentionSyncForDoctor, describeWarmingTier, syncCacheRetentionEnvForModel } from "./retention-sync.ts";
+import { type LongRetentionEffect, describeLongRetentionEffect, longRetentionEffect } from "./long-retention.ts";
+
+/** First Pi version that honours compat.promptCacheKeyMode. */
+const PROMPT_CACHE_KEY_MODE_SINCE = "1.5.1";
 
 /**
  * Everything the command needs from the extension instance. The extension keeps this state in closures
@@ -55,7 +63,7 @@ export type CommandRuntime = {
   getLastStatusText(): string | undefined;
   clearLastStatusText(): void;
   /** Pi `cacheWarming` mode, or "unsupported" on hosts without the settings API. */
-  getCacheWarmingMode?(): CacheWarmingMode | "unsupported";
+  getCacheWarmingSetting?(): CacheWarmingSetting | "unsupported";
 };
 
 export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
@@ -92,12 +100,16 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
 
       if (subcommand === "enable") {
         setRuntimeOptimizerEnabled(true);
+        // Enabling only flips the flag; force long retention only when the
+        // current model uses a Pi built-in transport (issue #34).
+        syncCacheRetentionEnvForModel(selectedModel, cmdCtx);
         await resetCurrentSessionStats();
         await flushPersistCacheStats(cmdCtx);
         await publishStatus(cmdCtx, model);
         cmdCtx.ui.notify(`✅ Pi Cache Optimizer enabled for this Pi process. Local footer stats were reset for before/after comparison.\n${formatOptimizerRuntimeMode()}`, "info");
       } else if (subcommand === "disable") {
         setRuntimeOptimizerEnabled(false);
+        syncCacheRetentionEnvForModel(selectedModel, cmdCtx);
         providerRequestStates.length = 0;
         await resetCurrentSessionStats();
         await flushPersistCacheStats(cmdCtx);
@@ -116,17 +128,25 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         const samples = sk ? getRecentSamples(sk) : [];
         const lowHitLines = buildLowHitDiagnosis(model, adapter, statsState, samples);
         const routeNote = describeNativeVirtualRouteNote(selectedModel, model);
-        const warmingLines = runtime.getCacheWarmingMode
+        const warmingSetting = runtime.getCacheWarmingSetting?.();
+        const warmingTier = resolvePromptCacheTier(selectedModel, cmdCtx, model);
+        const warmingLines = warmingSetting !== undefined
           ? buildCacheWarmingDiagnosis(model, {
-            mode: runtime.getCacheWarmingMode(),
+            mode: warmingSetting === "unsupported" ? "unsupported" : warmingSetting.mode,
+            explicit: warmingSetting === "unsupported" ? undefined : warmingSetting.explicit,
+            ignoredProjectMode: warmingSetting === "unsupported" ? undefined : warmingSetting.ignoredProjectMode,
             tier: process.env[PI_CACHE_RETENTION_ENV] === LONG_CACHE_RETENTION_VALUE ? "long" : "short",
             zeroPriceWarming: isZeroPriceWarmingEnabled(),
             typoHints: false,
+            longSource: warmingTier.info.longSource,
+            longEffectText: warmingTier.effectText,
+            longTakesEffect: warmingTier.longTakesEffect,
           }).lines
           : [];
         const kimiBaseUrlLines = buildKimiBaseUrlDoctorLines(model);
         const modelsJsonLintLines = buildModelsJsonLintDoctorLines();
-        const fullDiagnosis = [routeNote, diagnosis, formatCacheRetentionSetting() + " · " + PI_CACHE_RETENTION_ENV + "=" + (process.env[PI_CACHE_RETENTION_ENV] ?? "(unset)"), kimiBaseUrlLines.length > 0 ? kimiBaseUrlLines.join("\n") : undefined, modelsJsonLintLines.length > 0 ? modelsJsonLintLines.join("\n") : undefined, describeSkillCompressionOutcome(), describePromptCacheRetentionDecision(getLastPromptCacheRetentionDecision()), ...warmingLines, ...lowHitLines].filter((line) => line !== undefined).join("\n");
+        const retentionLines = [retentionDoctorLine(), ...describeCacheRetentionSyncForDoctor(selectedModel, cmdCtx)];
+        const fullDiagnosis = [routeNote, diagnosis, ...retentionLines, kimiBaseUrlLines.length > 0 ? kimiBaseUrlLines.join("\n") : undefined, modelsJsonLintLines.length > 0 ? modelsJsonLintLines.join("\n") : undefined, describeSkillCompressionOutcome(), describeOverviewStripOutcome(), describePromptCacheRetentionDecision(getLastPromptCacheRetentionDecision()), ...warmingLines, ...lowHitLines].filter((line) => line !== undefined).join("\n");
         cmdCtx.ui.notify(fullDiagnosis, "info");
       } else if (subcommand === "stats") {
         const aggregate = await refreshShardAggregate();
@@ -146,20 +166,10 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         const requestedMode = commandParts[2];
         const feature = configKey ? FEATURE_COMMAND_MAP[configKey] : undefined;
         if (configKey === "retention") {
-          const retentionMode = parseCacheRetentionMode(requestedMode);
-          if (!retentionMode) {
-            cmdCtx.ui.notify(`Usage: /cache-optimizer config retention long|short|none|startup\nCurrent: ${formatCacheRetentionSetting()}`, "info");
-            return;
-          }
-          try {
-            await writePersistedRetention(retentionMode);
-            if (isRuntimeOptimizerEnabled()) applyPersistedCacheRetention(process.env, STARTUP_CACHE_RETENTION_ENV);
+          await runRetentionCommand(requestedMode, cmdCtx, selectedModel, async () => {
             clearLastStatusText();
             await publishStatus(cmdCtx, model);
-            cmdCtx.ui.notify(`✅ ${formatCacheRetentionSetting()}. Persistent config overrides ${RETENTION_ENV}.`, "info");
-          } catch (error) {
-            cmdCtx.ui.notify(`❌ Could not update retention: ${error instanceof Error ? error.message : String(error)}`, "error");
-          }
+          });
           return;
         }
         if (feature && (requestedMode === "on" || requestedMode === "off")) {
@@ -169,7 +179,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             await publishStatus(cmdCtx, model);
             cmdCtx.ui.notify(`✅ ${configKey} set to ${requestedMode}. Persistent config overrides its environment variable.`, "info");
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Could not update ${configKey}: ${error instanceof Error ? error.message : String(error)}`, "error");
+            cmdCtx.ui.notify(`❌ Could not update ${configKey}: ${formatErrorForUser(error)}`, "error");
           }
           return;
         }
@@ -180,21 +190,21 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             await publishStatus(cmdCtx, model);
             cmdCtx.ui.notify("✅ Feature configuration reset. Environment variables now apply again.", "info");
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Could not reset feature configuration: ${error instanceof Error ? error.message : String(error)}`, "error");
+            cmdCtx.ui.notify(`❌ Could not reset feature configuration: ${formatErrorForUser(error)}`, "error");
           }
           return;
         }
         if (!configKey) {
-          cmdCtx.ui.notify(formatPersistentFeatureConfig() + `\n• Footer mode: ${resolveFooterStatsMode(persistedFooterStatsMode).mode}` + `\n• ${formatCacheRetentionSetting()}` + "\n\n" +
-            "Usage: /cache-optimizer config <feature> on|off | footer-mode total|session|process | retention long|short|none|startup | reset", "info");
+          cmdCtx.ui.notify(formatPersistentFeatureConfig() + `\n• Footer mode: ${resolveFooterStatsMode(persistedFooterStatsMode).mode}` + "\n\n" +
+            "Usage: /cache-optimizer config <feature> on|off | footer-mode total|session|process | reset", "info");
           return;
         }
         if (configKey !== "footer-mode" || !requestedMode || !["session", "total", "process"].includes(requestedMode)) {
           const resolved = resolveFooterStatsMode(persistedFooterStatsMode);
           cmdCtx.ui.notify(
             `Usage: /cache-optimizer config footer-mode total|session|process\n` +
-            `       /cache-optimizer config retention long|short|none|startup\n` +
             `       /cache-optimizer config prompt-rewrite|virtual-rewrite|skill-compression|openai-cache-key|tool-order|zero-price-warming|stats-incremental on|off\n` +
+            `       /cache-optimizer config retention long|short|none|startup\n` +
             `       /cache-optimizer config reset\n` +
             `Current footer mode: ${resolved.mode} (${resolved.source})`,
             "info",
@@ -215,7 +225,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
           );
         } catch (error) {
           cmdCtx.ui.notify(
-            `❌ Could not update footer mode config: ${error instanceof Error ? error.message : String(error)}`,
+            `❌ Could not update footer mode config: ${formatErrorForUser(error)}`,
             "error",
           );
         }
@@ -269,7 +279,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             setPersistedCacheOptimizerConfig(readPersistedCacheOptimizerConfig());
             cmdCtx.ui.notify(`✅ Restored prompt_cache_key behavior for ${modelKey(model)}. Run /reload or restart Pi for the change to take effect.`, "info");
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Prompt cache key rollback refused: ${error instanceof Error ? error.message : String(error)}. No changes were made.`, "error");
+            cmdCtx.ui.notify(`❌ Prompt cache key rollback refused: ${formatErrorForUser(error)}. No changes were made.`, "error");
           }
           return;
         }
@@ -408,7 +418,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         }
 
         if (commandParts[1] === "prompt-cache") {
-          await runPromptCacheFix(cmdCtx, model);
+          await runPromptCacheFix(cmdCtx, model, resolvePromptCacheTier(selectedModel, cmdCtx, model));
           return;
         }
 
@@ -431,6 +441,17 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
           if (isPromptCacheKeyOmittedForModel(model)) {
             cmdCtx.ui.notify(`✅ prompt_cache_key is already omitted for "${modelKey(model)}".`, "info");
             return;
+          }
+          // Only Pi 1.5.1+ honours promptCacheKeyMode; older hosts still send the key themselves.
+          if (getPromptCacheKeyMode(model) === "disabled" && isPiVersionAtLeast(HOST_PI_VERSION, PROMPT_CACHE_KEY_MODE_SINCE) === true) {
+            cmdCtx.ui.notify(`✅ prompt_cache_key is already omitted for "${modelKey(model)}": its compat.promptCacheKeyMode is "disabled" (Pi 1.5.1+), and this extension does not add the key back. No changes were made.`, "info");
+            return;
+          }
+          // models.json says "disabled" but Pi's runtime model does not: Pi drops
+          // provider/models[] compat for models an extension provider defines,
+          // so Pi itself may still send the key. Say so, then offer the omit rule.
+          if (isPromptCacheKeyDisabledInModelsJson(model) && isPiVersionAtLeast(HOST_PI_VERSION, PROMPT_CACHE_KEY_MODE_SINCE) === true) {
+            cmdCtx.ui.notify(`ℹ️ models.json sets compat.promptCacheKeyMode to "disabled" for "${modelKey(model)}", but Pi's model does not carry it (Pi applies only modelOverrides compat to models an extension provider defines), so Pi may still send prompt_cache_key. Move the setting to modelOverrides["${model.id}"].compat, or continue with this extension's omit rule.`, "info");
           }
           if (!cmdCtx.hasUI) {
             cmdCtx.ui.notify(
@@ -467,7 +488,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
               "info",
             );
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Could not save prompt cache key opt-out: ${error instanceof Error ? error.message : String(error)}. No changes were made.`, "error");
+            cmdCtx.ui.notify(`❌ Could not save prompt cache key opt-out: ${formatErrorForUser(error)}. No changes were made.`, "error");
           }
           return;
         }
@@ -621,7 +642,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
               invalidateModelsConfigCache();
               cmdCtx.ui.notify(`✅ Fix applied to ${getModelsJsonDisplayPath()}.\nBackup saved to: ${backupPath}\nRun /reload or restart Pi.`, "info");
             } catch (error) {
-              cmdCtx.ui.notify(`❌ Write failed: ${error instanceof Error ? error.message : String(error)}. Backup may be at: ${backupPath}`, "error");
+              cmdCtx.ui.notify(`❌ Write failed: ${formatErrorForUser(error)}. Backup may be at: ${backupPath}`, "error");
             }
             return;
           }
@@ -986,8 +1007,8 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             "Disable prompt_cache_key — Omit it for the active model",
             "Rollback — Undo the latest confirmed fix",
             "Footer mode — Choose total, session, or process stats",
-            "Retention — Choose long, short, none, or startup cache retention",
             "Reset — Reset local provider/model stats",
+            RETENTION_MENU_ITEM,
             "Cancel",
           ];
           const choice = await cmdCtx.ui.select("Cache Optimizer", menuOptions);
@@ -1018,18 +1039,10 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
                   ? "process"
                   : undefined;
             if (nextMode) await handleCacheOptimizerCommand(`config footer-mode ${nextMode}`, cmdCtx);
+          } else if (choice === RETENTION_MENU_ITEM) {
+            const nextRetention = await selectRetentionMode(cmdCtx);
+            if (nextRetention) await handleCacheOptimizerCommand(`config retention ${nextRetention}`, cmdCtx);
           } else if (choice === menuOptions[9]) {
-            const retentionOptions = [
-              "long — 1-hour cache TTL (upstream default)",
-              "short — 5-minute cache TTL",
-              "none — Remove PI_CACHE_RETENTION (Pi core default)",
-              "startup — Keep the value Pi started with",
-              "Cancel",
-            ];
-            const retentionChoice = await cmdCtx.ui.select("Cache retention mode", retentionOptions);
-            const nextRetention = retentionOptions.indexOf(retentionChoice ?? "Cancel");
-            if (nextRetention >= 0 && nextRetention < 4) await handleCacheOptimizerCommand(`config retention ${CACHE_RETENTION_MODES[nextRetention]}`, cmdCtx);
-          } else if (choice === menuOptions[10]) {
             await handleCacheOptimizerCommand("reset", cmdCtx);
           }
           // choice === "cancel" or undefined → no action
@@ -1048,7 +1061,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         diagnosis.push("  compat  — Show compat suggestion with edit location");
         diagnosis.push("  config prompt-rewrite|virtual-rewrite|skill-compression|openai-cache-key|tool-order|zero-price-warming|stats-incremental on|off — Persist feature settings");
         diagnosis.push("  config footer-mode total|session|process — Persist the footer stats mode");
-        diagnosis.push("  config retention long|short|none|startup — Persist the cache retention mode (steers PI_CACHE_RETENTION)");
+        diagnosis.push("  config retention long|short|none|startup — Persist the cache retention mode (fork)");
         diagnosis.push("  config reset — Remove persistent feature overrides");
         diagnosis.push("  fix     — Auto-fix compat issues (writes models.json or extension config, requires UI)");
         diagnosis.push("  fix prompt-cache — Add promptCache lifetimes so Pi's cache warming can run");
@@ -1101,20 +1114,51 @@ function declaredPromptCacheTier(model: PiModel, tier: "short" | "long"): number
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+type PromptCacheTierContext = {
+  info: WarmingTierInfo;
+  /** The tier the fix writes and doctor checks. */
+  tier: "short" | "long";
+  /** True only when the short path applies: long is the optimizer's no-effect default and no long is declared. */
+  switchesToShort: boolean;
+  effect: LongRetentionEffect;
+  /** describeLongRetentionEffect(effect), or undefined for a native virtual selection (physical model unknown). */
+  effectText?: string;
+  longTakesEffect: boolean;
+};
+
+/**
+ * The retention tier `/cache-optimizer fix prompt-cache` writes for, and whether long retention reaches the provider
+ * for `model` (the routed model the fix writes). A forced `long` that is only the optimizer's default and has no
+ * effect is treated as `short` when the model declares no `long`: declaring `short` then makes the optimizer
+ * restore short retention, so Pi warms at that lifetime. A model that already declares `long` keeps the long path.
+ */
+function resolvePromptCacheTier(selected: PiModel | undefined, ctx: ExtensionContext | ExtensionCommandContext, model: PiModel): PromptCacheTierContext {
+  const info = describeWarmingTier(selected, ctx);
+  const switchesToShort = info.longSource === "optimizer-no-effect" && declaredPromptCacheTier(model, "long") === undefined;
+  // A user-set long keeps prompt_cache_retention on every endpoint, so judge it with the user's request.
+  const effect = longRetentionEffect(model, { userRequestedLong: info.longSource === "user" });
+  // A native virtual selection always keeps long forced and its physical model is chosen after the hooks, so its
+  // own api says nothing about whether long reaches the provider: keep the pre-2.10.13 suggestions there.
+  if (info.longSource === "native-virtual") {
+    return { info, tier: info.tier, switchesToShort: false, effect, longTakesEffect: true };
+  }
+  return { info, tier: switchesToShort ? "short" : info.tier, switchesToShort, effect, effectText: describeLongRetentionEffect(effect), longTakesEffect: effect.effective };
+}
+
 /**
  * `/cache-optimizer fix prompt-cache`: add Pi's model-level promptCache
  * lifetimes so native cache warming can run. Same safety model as the compat
  * fix: preview + confirmation, timestamped backup, guarded atomic write,
  * post-write check, and a receipt that /cache-optimizer rollback understands.
  */
-async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel): Promise<void> {
-  const tier: "short" | "long" = process.env[PI_CACHE_RETENTION_ENV] === LONG_CACHE_RETENTION_VALUE ? "long" : "short";
+async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel, tierContext: PromptCacheTierContext): Promise<void> {
+  const { tier, switchesToShort, effectText, longTakesEffect } = tierContext;
   const declared = declaredPromptCacheTier(model, tier);
   if (declared !== undefined) {
     cmdCtx.ui.notify(`✅ ${modelKey(model)} already declares promptCache.${tier} (${declared}s). Nothing to fix.`, "info");
     return;
   }
-  const choice = choosePromptCacheLifetimes(model, tier);
+  const choice = choosePromptCacheLifetimes(model, tier, { longTakesEffect, longEffectText: effectText });
   const typoNoteLines = buildFixTypoNoteLines(model.provider, model.id);
   if ("error" in choice) {
     cmdCtx.ui.notify([`ℹ️ ${choice.error} No changes were made.`, ...typoNoteLines].join("\n"), "warning");
@@ -1157,7 +1201,10 @@ async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel
     plan.targetExistedBefore ? "" : "A new modelOverrides entry will be created for this model.",
     "",
     "Why: Pi only warms a prompt cache when the model declares its lifetime for the retention tier in use",
-    `(${tier} here). ${model.api === "anthropic-messages" ? "300s/3600s are Anthropic's documented 5m and 1h lifetimes, the values Pi ships for its own Claude models." : "300s is the conservative short lifetime."}`,
+    `(${tier} here). ${choice.promptCache.long !== undefined ? "300s/3600s are Anthropic's documented 5m and 1h lifetimes, the values Pi ships for its own Claude models." : "300s is the conservative short lifetime."}`,
+    switchesToShort
+      ? `Long retention is only the optimizer's default and has no effect for this model (${effectText}); with promptCache.short declared the optimizer switches to short retention and Pi warms the cache.`
+      : "",
     "",
     `A timestamped backup will be written to: ${backupPath}`,
     "Comments and unrelated fields are preserved. Undo with /cache-optimizer rollback.",
@@ -1206,7 +1253,7 @@ async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel
       "info",
     );
   } catch (error) {
-    cmdCtx.ui.notify(`❌ Write failed: ${error instanceof Error ? error.message : String(error)}. No changes were kept.`, "error");
+    cmdCtx.ui.notify(`❌ Write failed: ${formatErrorForUser(error)}. No changes were kept.`, "error");
   }
 }
 
@@ -1319,6 +1366,6 @@ async function runKimiBaseUrlFix(cmdCtx: ExtensionCommandContext, model: PiModel
       "info",
     );
   } catch (error) {
-    cmdCtx.ui.notify(`❌ Write failed: ${error instanceof Error ? error.message : String(error)}. No changes were kept.`, "error");
+    cmdCtx.ui.notify(`❌ Write failed: ${formatErrorForUser(error)}. No changes were kept.`, "error");
   }
 }

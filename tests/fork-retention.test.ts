@@ -5,20 +5,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
+import { CACHE_RETENTION_MODES, RETENTION_ENV, applyCacheRetentionMode, parseCacheRetentionMode, resolveCacheRetentionMode } from "../src/fork-retention.ts";
 import {
-  CACHE_RETENTION_MODES,
+  PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV,
   PI_CACHE_RETENTION_ENV,
-  RETENTION_ENV,
-  applyCacheRetentionMode,
   decidePromptCacheRetention,
   getOrCaptureCacheRetentionBaseline,
-  parseCacheRetentionMode,
-  resolveCacheRetentionMode,
 } from "../src/retention.ts";
 
 // config.ts, index.ts and command-completion.ts are loaded only through fresh(),
 // after agentDir(): a static import would bind STATE_DIR to the inherited agent dir.
 type ConfigModule = typeof import("../src/config.ts");
+type RetentionCommandModule = typeof import("../src/fork-retention-command.ts");
+type SyncModule = typeof import("../src/retention-sync.ts");
 type PromptCacheKeyConfigModule = typeof import("../src/prompt-cache-key-config.ts");
 type ExtensionModule = typeof import("../index.ts");
 type CompletionModule = typeof import("../src/command-completion.ts");
@@ -26,7 +25,7 @@ type CompletionModule = typeof import("../src/command-completion.ts");
 const CONFIG_FILE_NAME = "pi-cache-optimizer-config.json";
 const FOOTER_MODE_ENV = "PI_CACHE_OPTIMIZER_FOOTER_MODE";
 const BASELINE_SYMBOL_DESCRIPTION = "pi.cache.optimizer.retention-baseline.v1";
-const SNAPSHOT_KEYS = ["PI_CODING_AGENT_DIR", PI_CACHE_RETENTION_ENV, RETENTION_ENV, FOOTER_MODE_ENV] as const;
+const SNAPSHOT_KEYS = ["PI_CODING_AGENT_DIR", PI_CACHE_RETENTION_ENV, PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV, RETENTION_ENV, FOOTER_MODE_ENV] as const;
 
 const envSnapshot = Object.fromEntries(SNAPSHOT_KEYS.map((key) => [key, process.env[key]]));
 const tempDirs: string[] = [];
@@ -46,7 +45,7 @@ afterEach(async () => {
 });
 
 async function agentDir(config?: unknown): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "pi-cache-retention-mode-"));
+  const dir = await mkdtemp(join(tmpdir(), "pi-cache-fork-retention-"));
   tempDirs.push(dir);
   if (config !== undefined) await writeFile(join(dir, CONFIG_FILE_NAME), typeof config === "string" ? config : JSON.stringify(config) + "\n");
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -54,7 +53,7 @@ async function agentDir(config?: unknown): Promise<string> {
 }
 
 function fresh<T>(relativePath: string): Promise<T> {
-  const jiti = createJiti(join(process.cwd(), "tests", "retention-mode.test.ts"), { moduleCache: false });
+  const jiti = createJiti(join(process.cwd(), "tests", "fork-retention.test.ts"), { moduleCache: false });
   return jiti.import<T>(join(process.cwd(), relativePath));
 }
 
@@ -94,6 +93,7 @@ function child(entry: "index.ts" | "src/retention.ts", vars: Record<string, stri
   const env: Record<string, string | undefined> = { ...process.env };
   delete env[PI_CACHE_RETENTION_ENV];
   delete env[RETENTION_ENV];
+  delete env[PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV];
   for (const [key, value] of Object.entries(vars)) {
     if (value === undefined) delete env[key];
     else env[key] = value;
@@ -135,9 +135,9 @@ async function sessionStartValue(): Promise<string | undefined> {
 }
 
 async function enableSiteValue(): Promise<string | undefined> {
-  const config = await fresh<ConfigModule>("src/config.ts");
+  const harness = await commandHarness(undefined, { keepAgentDir: true });
   process.env[PI_CACHE_RETENTION_ENV] = "sentinel";
-  config.setRuntimeOptimizerEnabled(true);
+  await harness.handler("enable");
   return process.env[PI_CACHE_RETENTION_ENV];
 }
 
@@ -168,7 +168,7 @@ test("upstream-shaped: the I11 file keeps footerMode, retention and features", a
 
 test("modes: apply semantics", () => {
   const long: Record<string, string | undefined> = { PI_CACHE_RETENTION: "x" };
-  applyCacheRetentionMode("long", long);
+  applyCacheRetentionMode("long", long, { wasSet: false });
   assert.equal(long.PI_CACHE_RETENTION, "long");
 
   const short: Record<string, string | undefined> = {};
@@ -179,10 +179,6 @@ test("modes: apply semantics", () => {
   applyCacheRetentionMode("none", none);
   assert.equal("PI_CACHE_RETENTION" in none, false);
 
-  const startupNoSnapshot: Record<string, string | undefined> = { PI_CACHE_RETENTION: "x" };
-  applyCacheRetentionMode("startup", startupNoSnapshot);
-  assert.equal(startupNoSnapshot.PI_CACHE_RETENTION, "x");
-
   const startupUnset: Record<string, string | undefined> = { PI_CACHE_RETENTION: "x" };
   applyCacheRetentionMode("startup", startupUnset, { wasSet: false });
   assert.equal("PI_CACHE_RETENTION" in startupUnset, false);
@@ -190,6 +186,14 @@ test("modes: apply semantics", () => {
   const startupSet: Record<string, string | undefined> = { PI_CACHE_RETENTION: "x" };
   applyCacheRetentionMode("startup", startupSet, { wasSet: true, value: "short" });
   assert.equal(startupSet.PI_CACHE_RETENTION, "short");
+
+  // No mode but long may leave upstream's forced-long marker behind: it would
+  // tell a child Pi that its inherited value is not the user's.
+  for (const mode of CACHE_RETENTION_MODES) {
+    const forced: Record<string, string | undefined> = { PI_CACHE_RETENTION: "long", [PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV]: "1" };
+    applyCacheRetentionMode(mode, forced, { wasSet: false });
+    assert.equal(PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV in forced, mode === "long", mode);
+  }
 });
 
 test("modes: parse trims and lowercases, rejects unknown values", () => {
@@ -212,7 +216,7 @@ test("modes: each mode at enable and session_start", async () => {
     long: "long",
     short: "short",
     none: undefined,
-    startup: "sentinel",
+    startup: startupValue(),
   };
   for (const mode of CACHE_RETENTION_MODES) {
     await agentDir({ version: 3, retention: mode });
@@ -338,7 +342,7 @@ test("writers: retention survives prompt-cache-key fix and rollback", async () =
 
 test("writers: writePersistedRetention upgrades v1/v2 and keeps siblings", async () => {
   const dir = await agentDir();
-  const config = await fresh<ConfigModule>("src/config.ts");
+  const config = await fresh<RetentionCommandModule>("src/fork-retention-command.ts");
 
   const v2Path = join(dir, "v2.json");
   await writeFile(v2Path, JSON.stringify({ version: 2, footerMode: "total", promptCacheKey: { omit: ["p/m"] } }) + "\n");
@@ -401,6 +405,7 @@ type CommandHarness = {
   selectCalls: string[];
   handler: (args: string) => Promise<unknown>;
   sessionStart: () => Promise<void>;
+  emit: (event: string) => Promise<void>;
 };
 
 function claudeModel() {
@@ -421,9 +426,9 @@ function claudeModel() {
 
 async function commandHarness(
   config: unknown,
-  options: { hasUI?: boolean; model?: unknown; select?: (title: string, options: string[]) => string | undefined } = {},
+  options: { keepAgentDir?: boolean; hasUI?: boolean; model?: unknown; select?: (title: string, options: string[]) => string | undefined } = {},
 ): Promise<CommandHarness> {
-  const dir = await agentDir(config);
+  const dir = options.keepAgentDir ? process.env.PI_CODING_AGENT_DIR! : await agentDir(config);
   const extension = await fresh<ExtensionModule>("index.ts");
   const commands = new Map<string, { handler: (args: string, context: unknown) => Promise<unknown> }>();
   const handlers = new Map<string, (event: unknown, context: unknown) => unknown>();
@@ -462,6 +467,12 @@ async function commandHarness(
     handler: (args) => command.handler(args, context),
     sessionStart: async () => {
       await handlers.get("session_start")?.({ reason: "startup" }, context);
+      await extension.__internals_for_tests.waitForStatsRestore();
+    },
+    emit: async (event) => {
+      const handler = handlers.get(event);
+      assert.ok(handler, `${event} handler registered`);
+      await handler({ reason: "startup", model: options.model, systemPrompt: "prompt", systemPromptOptions: {}, headers: {} }, context);
       await extension.__internals_for_tests.waitForStatsRestore();
     },
   };
@@ -578,9 +589,32 @@ test("surfaces: completion offers exactly the four modes", async () => {
 
 test("invalid: the Retention line names the source actually used", async () => {
   await agentDir({ version: 3, retention: "forever" });
-  const config = await fresh<ConfigModule>("src/config.ts");
+  const command = await fresh<RetentionCommandModule>("src/fork-retention-command.ts");
   process.env[RETENTION_ENV] = "short";
-  assert.equal(config.formatCacheRetentionSetting(), "Retention: short (env)");
+  assert.match(command.retentionDoctorLine(), /^Retention: short \(env\)/);
   process.env[RETENTION_ENV] = "forever";
-  assert.equal(config.formatCacheRetentionSetting(), "Retention: long (default)");
+  assert.match(command.retentionDoctorLine(), /^Retention: long \(default\)/);
+});
+
+// Why the fork exists: Pi gives Bedrock a 1-hour cache TTL whenever PI_CACHE_RETENTION is long, with no
+// per-model opt-out, and upstream forces long there before every request. If the first assertion of this test
+// ever fails after a sync, upstream has stopped doing that: check docs/fork.md, the fork may be obsolete.
+const BEDROCK = { ...claudeModel(), provider: "amazon-bedrock", id: "us.anthropic.claude-sonnet-4-5", api: "bedrock-converse-stream", baseUrl: "" };
+
+test("bedrock: upstream still forces long by default, and short holds at every sync point", async () => {
+  await agentDir();
+  const upstream = (await fresh<SyncModule>("src/retention-sync.ts")).syncCacheRetentionEnvForModel(BEDROCK as never);
+  assert.equal(upstream.forceLong, true);
+  assert.equal(process.env[PI_CACHE_RETENTION_ENV], "long");
+
+  const extensionProvider = { ...BEDROCK, provider: "devin", api: "devin-connect" };
+  const virtual = { ...BEDROCK, provider: "virtual", api: "pi-virtual" };
+  for (const model of [BEDROCK, claudeModel(), extensionProvider, virtual]) {
+    const harness = await commandHarness({ version: 3, retention: "short" }, { model });
+    for (const event of ["session_start", "model_select", "before_agent_start", "turn_start", "before_provider_headers"]) {
+      process.env[PI_CACHE_RETENTION_ENV] = "sentinel";
+      await harness.emit(event);
+      assert.equal(process.env[PI_CACHE_RETENTION_ENV], "short", `${model.api} ${event}`);
+    }
+  }
 });

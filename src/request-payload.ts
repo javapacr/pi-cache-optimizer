@@ -12,7 +12,11 @@ export function clampPromptCacheKey(key: string | undefined): string | undefined
 
   const chars = Array.from(normalized);
   if (chars.length <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH) return normalized;
-  return chars.slice(0, OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH).join("");
+  // Preserve distinctions between long caller-supplied keys. A plain prefix
+  // truncation would make unrelated keys share one provider cache partition.
+  const digest = createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 16);
+  const prefixLength = OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH - digest.length - 1;
+  return `${chars.slice(0, prefixLength).join("")}-${digest}`;
 }
 
 /**
@@ -98,11 +102,46 @@ export function addEffectiveSessionAffinityHeaders(
   return changed;
 }
 
+function normalizePromptCacheKeyMode(mode: unknown): "auto" | "enabled" | "disabled" | undefined {
+  // Pi's transport reads `compat.promptCacheKeyMode ?? "auto"` and sends no key
+  // for any value other than "auto" or "enabled"; models.json is
+  // schema-validated, so only an extension provider can supply another value.
+  if (mode === undefined || mode === null) return undefined;
+  return mode === "auto" || mode === "enabled" ? mode : "disabled";
+}
+
+/**
+ * Pi 1.5.1+ `compat.promptCacheKeyMode` as Pi's transport sees it: the runtime
+ * model's compat, into which Pi already merged models.json (provider compat and
+ * models[] for models.json models, modelOverrides for every model).
+ */
+export function getPromptCacheKeyMode(model: PiModel | undefined): "auto" | "enabled" | "disabled" | undefined {
+  return normalizePromptCacheKeyMode(asRecord(asRecord(model as unknown)?.compat)?.promptCacheKeyMode);
+}
+
+/**
+ * "disabled" set in models.json (modelOverrides > models[] > provider compat)
+ * for this provider/model. Pi drops provider and models[] compat for models an
+ * extension provider defines, so this can hold while getPromptCacheKeyMode does not.
+ */
+export function isPromptCacheKeyDisabledInModelsJson(model: PiModel | undefined): boolean {
+  if (!model) return false;
+  const layers = getEffectiveCompatSources(model, readEffectiveCompatConfig())
+    .filter(({ source }) => source !== "runtime")
+    .reverse();
+  const configured = layers.find(({ compat }) => Object.prototype.hasOwnProperty.call(compat, "promptCacheKeyMode"));
+  return configured !== undefined && normalizePromptCacheKeyMode(configured.compat.promptCacheKeyMode) === "disabled";
+}
+
 export function shouldInjectOpenAIPromptCacheKeyForModel(model: PiModel | undefined): boolean {
   // Pi 1.0+ owns prompt_cache_key for Responses/Codex transports. Keep this
   // extension's fallback limited to openai-completions proxies, where Pi's
   // provider extensions may not supply the session key.
-  return isOpenAICompatibleProxyApi(model?.api);
+  if (!isOpenAICompatibleProxyApi(model?.api)) return false;
+  // Pi 1.5.1+: "disabled" is the user's explicit choice for an endpoint that
+  // rejects the key; never put it back. models.json may only add that
+  // restriction, never lift a runtime "disabled".
+  return getPromptCacheKeyMode(model) !== "disabled" && !isPromptCacheKeyDisabledInModelsJson(model);
 }
 
 export function isPromptCacheKeyOmittedForModel(model: PiModel | undefined, config: PersistedCacheOptimizerConfig | PersistedCacheOptimizerConfigV3 = persistedCacheOptimizerConfig): boolean {
@@ -124,25 +163,26 @@ export function collectAnthropicCacheControlsInWireOrder(payload: unknown): Unkn
   if (!record) return [];
 
   const controls: UnknownRecord[] = [];
-  const collectFromBlock = (value: unknown): void => {
-    const cacheControl = asRecord(asRecord(value)?.cache_control);
+  const collectFromValue = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) collectFromValue(item);
+      return;
+    }
+    const block = asRecord(value);
+    if (!block) return;
+    const cacheControl = asRecord(block.cache_control);
     if (cacheControl?.type === "ephemeral") controls.push(cacheControl);
+    // Pi transports may represent content as a single block or nest block
+    // groups under content. Walk object values so both forms keep wire order.
+    for (const [key, child] of Object.entries(block)) {
+      if (key !== "cache_control") collectFromValue(child);
+    }
   };
 
   // Anthropic processes cache breakpoints in tools → system → messages order.
-  if (Array.isArray(record.tools)) {
-    for (const tool of record.tools) collectFromBlock(tool);
-  }
-  if (Array.isArray(record.system)) {
-    for (const block of record.system) collectFromBlock(block);
-  }
-  if (Array.isArray(record.messages)) {
-    for (const message of record.messages) {
-      const content = asRecord(message)?.content;
-      if (!Array.isArray(content)) continue;
-      for (const block of content) collectFromBlock(block);
-    }
-  }
+  collectFromValue(record.tools);
+  collectFromValue(record.system);
+  collectFromValue(record.messages);
 
   return controls;
 }

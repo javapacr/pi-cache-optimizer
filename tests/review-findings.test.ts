@@ -133,25 +133,12 @@ describe("footer status separation and command completion", () => {
       [{ value: "config footer-mode session", label: "session" }],
     );
     assert.deepEqual(
-      internals.getCacheOptimizerArgumentCompletions("config r"),
-      [{ value: "config retention", label: "retention" }, { value: "config reset", label: "reset" }],
-    );
-    assert.deepEqual(
-      internals.getCacheOptimizerArgumentCompletions("config retention "),
-      ["long", "short", "none", "startup"].map((value) => ({ value: `config retention ${value}`, label: value })),
-    );
-    assert.deepEqual(
-      internals.getCacheOptimizerArgumentCompletions("config retention s"),
-      [{ value: "config retention short", label: "short" }, { value: "config retention startup", label: "startup" }],
-    );
-    assert.deepEqual(
       internals.getCacheOptimizerArgumentCompletions("fix p"),
       [{ value: "fix prompt-cache", label: "prompt-cache" }, { value: "fix prompt-cache-key", label: "prompt-cache-key" }],
     );
     assert.equal(internals.getCacheOptimizerArgumentCompletions("unknown "), null);
     assert.equal(internals.getCacheOptimizerArgumentCompletions("config unknown "), null);
     assert.equal(internals.getCacheOptimizerArgumentCompletions("config footer-mode session extra"), null);
-    assert.equal(internals.getCacheOptimizerArgumentCompletions("config retention long extra"), null);
     assert.equal(internals.getCacheOptimizerArgumentCompletions(undefined as unknown as string), null);
   });
 });
@@ -3303,6 +3290,44 @@ describe("prompt_cache_key model opt-out", () => {
       });
     } finally {
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("fix prompt-cache-key makes no change when Pi 1.5.1+ already omits the key via promptCacheKeyMode", async () => {
+    const tempAgentDir = await mkdtemp(join(tmpdir(), "pi-cache-key-mode-command-test-"));
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = tempAgentDir;
+      await writeFile(join(tempAgentDir, "pi-cache-optimizer-config.json"), JSON.stringify({ version: 1, footerMode: "process" }) + "\n");
+      const jiti = createJiti(join(process.cwd(), "tests", "review-findings.test.ts"), { interopDefault: false, moduleCache: false });
+      const freshModule = await jiti.import<typeof import("../index.ts")>(join(process.cwd(), "index.ts"));
+      const commands = new Map<string, { handler: (args: string, context: any) => unknown }>();
+      freshModule.default({
+        on() {},
+        registerCommand(name: string, command: { handler: (args: string, context: any) => unknown }) { commands.set(name, command); },
+      } as any);
+      const notifications: string[] = [];
+      let confirmations = 0;
+      const disabledModel = { ...model, compat: { ...(model.compat ?? {}), promptCacheKeyMode: "disabled" } };
+      const context = {
+        model: disabledModel,
+        hasUI: true,
+        sessionManager: { getSessionId: () => "fixture-session" },
+        modelRegistry: { find: () => undefined, getAvailable: () => [], getAll: () => [] },
+        ui: {
+          confirm: async () => { confirmations++; return true; },
+          notify: (message: string) => notifications.push(message),
+          setStatus() {},
+        },
+      };
+      await commands.get("cache-optimizer")?.handler("fix prompt-cache-key", context);
+      assert.equal(confirmations, 0);
+      assert.match(notifications.at(-1) ?? "", /promptCacheKeyMode is "disabled"/);
+      assert.deepEqual(freshModule.__internals_for_tests.readPersistedCacheOptimizerConfig(), { version: 2, footerMode: "process" });
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      await rm(tempAgentDir, { recursive: true, force: true });
     }
   });
 

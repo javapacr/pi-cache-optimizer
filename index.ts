@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { readFileSync } from "node:fs";
 import {
   type ExtensionAPI, type ExtensionContext
 } from "@earendil-works/pi-coding-agent";
@@ -16,15 +17,18 @@ import { ARCHIVE_ABANDONED_ACTIVE_MS, SHARD_ARCHIVE_PATH, isArchivableShard, typ
 import { type CacheProviderId, type CacheStats, LEGACY_STATE_FILE_PATH, acquireStatsMaintenanceLock, isMaintenanceMarkerDue, renameWithRetry, setStatsFsTestHooks, holdsStatsMaintenanceLock, releaseStatsMaintenanceLock, touchStatsMaintenanceLock, type PersistedRoutedModelRef, type PersistedStatsShardV7, SHARD_FILES_DIR, SHARD_GLOBAL_EPOCH_PATH, SHARD_RETENTION_MS, SHARD_STATE_DIR, STATE_FILE_PATH, type ShardAggregate, type UsageSnapshot, addUsageToCacheStats, advanceGlobalStatsEpoch, advanceModelStatsEpoch, aggregateStatsShardsV7, cleanupStatsShardsV7, cloneCacheStats, mapWithConcurrency, currentLocalDay, emptyAllCacheStats, emptyCacheStats, initialEpoch, loadStatsShardAggregateV7, modelEpochPath, parseCacheStats, parsePersistedRoutedModelRef, parsePersistedStatsShardV7, readGlobalStatsEpoch, readModelStatsEpoch, readValidStatsShardsV7, removeLegacyStatsFiles, writeStatsShardV7, type ShardEpochs, readEpochFileResult, readEpochFileWithRetry, createShardAggregatorSync, SHARD_FILE_NAME_PATTERN } from "./src/stats-store.ts";
 import { STATS_FULL_SCAN_INTERVAL_MS, StatsRefreshScheduler, type StatsWatchHandle, createFsShardWatch, TieredShardIndex, getStatsRefreshTestHooks, setStatsRefreshTestHooks } from "./src/stats-refresh.ts";
 import { countingStatsReadFs, setStatsReadFsForTests, statsReadFs } from "./src/stats-fs.ts";
-import { PI_VIRTUAL_MODEL_API, getCompat, isAnthropicMessagesApi, isKimiCodingEmptySignatureModel, isKnownThirdPartyOpenAIEndpoint, isMistralConversationsApi, isNativeVirtualModel, isOfficialOpenAIBaseUrl, isOpenAICompatibleApi, isOpenAICompatibleProxyApi, isOpenAIFamilyAssistantMessage, isOpenAIFamilyModel, isOpenAIFamilyToken, isPiBuiltInLlamaCppModel, isResponsesPromptRewriteBypassApi, isRoutedFallbackModel, isValidModelsConfigForEffectiveCompat, modelKey, readEffectiveCompatConfig } from "./src/model-identity.ts";
+import { PI_VIRTUAL_MODEL_API, getCompat, isAnthropicMessagesApi, isKimiCodingEmptySignatureModel, isKnownThirdPartyOpenAIEndpoint, isMistralConversationsApi, isNativeVirtualModel, isOfficialOpenAIBaseUrl, isOpenAICompatibleApi, isOpenAICompatibleProxyApi, isOpenAIFamilyAssistantMessage, isOpenAIFamilyModel, isOpenAIFamilyToken, isPiBuiltInLlamaCppModel, isResponsesPromptRewriteBypassApi, isRoutedFallbackModel, isValidModelsConfigForEffectiveCompat, modelKey } from "./src/model-identity.ts";
 import { STATS_INCREMENTAL_ENV, STATS_TIMING_ENV, STATS_VERIFY_ENV, isStatsIncrementalEnabled, isStatsVerifyEnabled, statsTimingLogPath } from "./src/config.ts";
 import { CONFIG_FILE_PATH, VIRTUAL_REWRITE_ENV, FOOTER_MODE_ENV, TOOL_ORDER_ENV, featureEnabled, footerStatsMode, isEnabledEnv, isToolOrderEnabled, parseFooterStatsMode, parsePersistedCacheOptimizerConfig, readPersistedCacheOptimizerConfig, resolveFooterStatsMode, runtimeOptimizerEnabled, setPersistedCacheOptimizerConfig, shouldInjectOpenAIPromptCacheKey, writePersistedCacheOptimizerConfig, writePersistedFeature, writePersistedFooterMode } from "./src/config.ts";
-import { decideZeroPriceWarming, readCacheWarmingMode } from "./src/cache-warming.ts";
-import { LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_BASELINE_SYMBOL, PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, captureCacheRetentionEnv, getOrCaptureCacheRetentionBaseline, decidePromptCacheRetention, recordPromptCacheRetentionDecision, requestLongCacheRetention, restoreCacheRetentionEnv, userRequestedLongCacheRetention } from "./src/retention.ts";
-import { applyPersistedCacheRetention, isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
+import { HOST_PI_VERSION, readHostCacheWarmingDefault } from "./src/host-pi.ts";
+import { decideZeroPriceWarming, isIdleWarmingDecision, readCacheWarmingSetting } from "./src/cache-warming.ts";
+import { LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_BASELINE_SYMBOL, PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV, PI_BUILT_IN_TRANSPORT_APIS, captureCacheRetentionEnv, getOrCaptureCacheRetentionBaseline, decidePromptCacheRetention, isPiBuiltInTransportApi, recordPromptCacheRetentionDecision, requestLongCacheRetention, restoreCacheRetentionEnv, userRequestedLongCacheRetention } from "./src/retention.ts";
+import { decideCacheRetentionForModel, describeCacheRetentionSyncForDoctor, syncCacheRetentionEnvForModel } from "./src/retention-sync.ts";
+import { hasExplicitLongRetentionOptIn, promptCacheRetentionGateInputFor } from "./src/long-retention.ts";
+import { isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
 import { compareToolOrderEntries, getToolNameForPayload, isKnownToolOrderApi, isToolOrderingEligibleModel, isVerifiedToolForApi, normalizeToolsInPayload, sortToolsInPayload } from "./src/tool-ordering.ts";
-import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
-import { addEffectiveSessionAffinityHeaders, addOpenAIPromptCacheKey, clampPromptCacheKey, collectAnthropicCacheControlsInWireOrder, downgradeAnthropicLongCacheControls, getEffectiveCompatValueSource, hasAnthropicCacheTtlOrderError, hasEffectivePromptCacheKey, isPromptCacheKeyOmittedForModel, normalizeAnthropicCacheControlTtlOrder, omitOpenAIPromptCacheKeys, shouldInjectOpenAIPromptCacheKeyForModel, withAnthropicCacheTtlRepair, withoutPromptCacheRetention, derivePromptCacheKey } from "./src/request-payload.ts";
+import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, compressSkillsViaSectionDetailed, locateUneditableSkillList, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, stripSessionOverviewFromOptions, countUnstrippedOverviews, recordOverviewStripOutcome, getLastOverviewStripOutcome, describeOverviewStripOutcome, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
+import { addEffectiveSessionAffinityHeaders, addOpenAIPromptCacheKey, clampPromptCacheKey, collectAnthropicCacheControlsInWireOrder, downgradeAnthropicLongCacheControls, getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyDisabledInModelsJson, hasAnthropicCacheTtlOrderError, hasEffectivePromptCacheKey, isPromptCacheKeyOmittedForModel, normalizeAnthropicCacheControlTtlOrder, omitOpenAIPromptCacheKeys, shouldInjectOpenAIPromptCacheKeyForModel, withAnthropicCacheTtlRepair, withoutPromptCacheRetention, derivePromptCacheKey } from "./src/request-payload.ts";
 import { PI_CACHE_HINTS_SYMBOL, PI_ROUTING_REGISTRY_SYMBOL, type PiCacheHintsInput, type PiCacheHintsOutput, applyConfiguredTransportToModel, canRewriteNativeVirtualPrompt, describeNativeVirtualRouteNote, ensureRoutingRegistry, findModelInRegistry, findNativeVirtualDispatches, getProtocolGlobal, getProviderPayloadModelId, getRoutingRegistry, hashSessionId, installCacheHintsService, nativeVirtualDispatchFromMessage, nativeVirtualDispatchToModel, parseRouteSnapshot, resolveActiveRouteSnapshot, resolveNativeVirtualRequestModel, resolveNativeVirtualRouteModel, resolveRouteModel, routeSnapshotToPiModel, sessionHashFromContext } from "./src/routing.ts";
 import { CONFIG_RECEIPT_PATH, applyPromptCacheKeyConfigFix, configReceiptBackupPath, parsePromptCacheKeyConfigReceipt, rollbackPromptCacheKeyConfig, writePromptCacheKeyConfigReceipt } from "./src/prompt-cache-key-config.ts";
 import { buildDeepSeekCompatSuggestion, buildDeepSeekCompatWarningText, buildModelCompatOverride, buildOpenAIProxyCompatWarningText, buildProviderCompatOverride, buildSafeOpenAIProxyCompatSuggestion, describeMissingAdaptiveThinkingCompat, describeMissingCacheCompatForModel, describeMissingDeepSeekCompat, describeMissingOpenAICompatibleProxyCompat, getAgentDirDisplayPath, getModelsJsonDisplayPath, isAdaptiveThinkingCompatApplicable, isDeepSeekWireCompatApplicable } from "./src/compat-advice.ts";
@@ -39,7 +43,7 @@ import { type PiCacheHintSnapshot, getCacheHintsService, getSessionPromptCacheKe
 import { isActionablePromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceiptSnapshot } from "./src/prompt-cache-key-config.ts";
 import { formatOptimizerRuntimeMode, getOptimizerRuntimeModeLines, readPersistedFooterMode } from "./src/config.ts";
 import { getCacheOptimizerArgumentCompletions } from "./src/command-completion.ts";
-import { MAX_PROVIDER_REQUEST_STATES, pruneProviderRequestStates, snapshotProviderRequestModel } from "./src/request-state.ts";
+import { MAX_PROVIDER_REQUEST_STATES, RETRY_PENDING_WINDOW_MS, isAwaitingProviderResponse, isJsonContentType, isRetryableProviderStatus, pruneProviderRequestStates, snapshotProviderRequestModel } from "./src/request-state.ts";
 import { NO_PROMPT_REWRITE_ENV } from "./src/config.ts";
 import { createCacheOptimizerCommandHandler } from "./src/command.ts";
 import { type ProviderRequestState } from "./src/request-state.ts";
@@ -110,10 +114,19 @@ function notifyCacheCompatIfNeeded(
 // this module. Tests await it after session_start; runtime code uses the
 // per-instance promise instead.
 let latestStatsRestoreForTests: Promise<void> = Promise.resolve();
-/** Per extension instance in this module: resolves once no footer refresh (or its publish) is in flight. */
-const statsRefreshSettledForTests = new Set<() => Promise<void>>();
+/**
+ * Per extension instance in this module: resolves once no footer refresh (or
+ * its publish) is in flight. Held weakly: Pi can call one loaded module's
+ * factory again (its factory cache, SDK hosts), and a strong reference here
+ * would keep every instance (and its last ctx) alive for the module's
+ * lifetime, including one that never saw session_shutdown. The instance's
+ * own handlers keep its drain function alive while the instance is.
+ */
+const statsRefreshSettledForTests = new Set<WeakRef<() => Promise<void>>>();
 
 export const __internals_for_tests = {
+  parseGlobalPiSettingsText: (text: string): unknown => parseGlobalPiSettingsText(text),
+  readHostCacheWarmingDefault: (): unknown => readHostCacheWarmingDefault(),
   waitForStatsRestore: (): Promise<void> => latestStatsRestoreForTests,
   /**
    * Footer refreshes after tool_execution_end, agent_settled and message_end
@@ -121,7 +134,11 @@ export const __internals_for_tests = {
    * asserting on what such a refresh publishes.
    */
   statsRefreshSettled: async (): Promise<void> => {
-    for (const settled of statsRefreshSettledForTests) await settled();
+    for (const ref of Array.from(statsRefreshSettledForTests)) {
+      const settled = ref.deref();
+      if (settled) await settled();
+      else statsRefreshSettledForTests.delete(ref);
+    }
   },
   setStatsRefreshTestHooks,
   setStatsReadFsForTests,
@@ -154,7 +171,11 @@ export const __internals_for_tests = {
   SKILL_COMPRESSION_MIN_COUNT,
   SKILL_PATH_RULE_WORDINGS,
   compressSkillsViaSection,
+  compressSkillsViaSectionDetailed,
   explainSkillCompressionSkip,
+  countUnstrippedOverviews,
+  getLastOverviewStripOutcome,
+  describeOverviewStripOutcome,
   NO_PROMPT_REWRITE_ENV,
   isEnabledEnv,
   featureEnabled,
@@ -168,6 +189,12 @@ export const __internals_for_tests = {
   isNonEmptyString,
   shouldInjectOpenAIPromptCacheKey,
   shouldInjectOpenAIPromptCacheKeyForModel,
+  isRetryableProviderStatus,
+  isAwaitingProviderResponse,
+  RETRY_PENDING_WINDOW_MS,
+  isJsonContentType,
+  getPromptCacheKeyMode,
+  isPromptCacheKeyDisabledInModelsJson,
   isOpenAICompatibleApi,
   isAnthropicMessagesApi,
   isOpenAICompatibleProxyApi,
@@ -247,6 +274,12 @@ export const __internals_for_tests = {
   captureCacheRetentionEnv,
   requestLongCacheRetention,
   restoreCacheRetentionEnv,
+  isPiBuiltInTransportApi,
+  PI_BUILT_IN_TRANSPORT_APIS,
+  PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV,
+  decideCacheRetentionForModel,
+  describeCacheRetentionSyncForDoctor,
+  syncCacheRetentionEnvForModel,
   setRuntimeOptimizerEnabled,
   isRuntimeOptimizerEnabled,
   getOptimizerRuntimeModeLines,
@@ -448,7 +481,41 @@ export const __internals_for_tests = {
   appendAdaptiveThinkingCompatAdviceLines,
 };
 
+/**
+ * Pi's global settings, the only source it reads `cacheWarming` from, parsed
+ * the way Pi parses them: strict JSON after stripping a BOM; a missing, empty
+ * unreadable or unparsable file counts as no settings, so Pi's default applies.
+ */
+function readGlobalPiSettings(): unknown {
+  let text: string;
+  try {
+    text = readFileSync(join(STATE_DIR, "settings.json"), "utf8");
+  } catch {
+    // Pi treats an unreadable global settings file as no settings, so its default applies.
+    return {};
+  }
+  return parseGlobalPiSettingsText(text);
+}
+
+function parseGlobalPiSettingsText(text: string): unknown {
+  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  if (body.trim() === "") return {};
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return asRecord(parsed) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+
 export default function (pi: ExtensionAPI) {
+  const readHostCacheWarmingSetting = () => readCacheWarmingSetting({
+    getSettings: typeof pi.getSettings === "function" ? () => pi.getSettings() : undefined,
+    readGlobalSettings: readGlobalPiSettings,
+    hostDefaultMode: readHostCacheWarmingDefault,
+    piVersion: HOST_PI_VERSION,
+  });
   const warnedModels = new Set<string>();
   const promptCacheRetention400Models = new Set<string>();
   const warnedPromptCacheRetention400Models = new Set<string>();
@@ -470,6 +537,10 @@ export default function (pi: ExtensionAPI) {
   let cacheStatsLegacyFamily: Partial<Record<CacheProviderId, CacheStats>> = emptyAllCacheStats();
   let lastStatusText: string | undefined;
   let persistenceWarningShown = false;
+  // A failed pre-persist refresh means the local epoch/snapshot may be stale.
+  // Keep the in-memory counters pending instead of overwriting the shard with
+  // a view that was not reconciled against other Pi processes.
+  let statsPersistPending = false;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let shardRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let shardWatcher: StatsWatchHandle | undefined;
@@ -588,7 +659,7 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  const uninstallCacheHintsService = installCacheHintsService(markOptimizerOwnedCacheHintsService({
+  const cacheHintsService = markOptimizerOwnedCacheHintsService({
     version: 1,
     getHints(input: PiCacheHintsInput): PiCacheHintsOutput | undefined {
       if (!runtimeOptimizerEnabled || !featureEnabled("promptRewrite", NO_PROMPT_REWRITE_ENV, true)) return undefined;
@@ -607,7 +678,12 @@ export default function (pi: ExtensionAPI) {
         cacheRetention: hint.cacheRetention,
       };
     },
-  }), { discardPrevious: isOptimizerOwnedCacheHintsService });
+  });
+  /** Undefined once session_shutdown took the service out; the next session_start puts it back. */
+  let uninstallCacheHintsService: (() => void) | undefined = installCacheHints();
+  function installCacheHints(): () => void {
+    return installCacheHintsService(cacheHintsService, { discardPrevious: isOptimizerOwnedCacheHintsService });
+  }
 
   /**
    * Build a session-scoped stats key from the current session hash + model key.
@@ -1164,7 +1240,12 @@ export default function (pi: ExtensionAPI) {
       if (backgroundStatsTasks.size === 0 && refreshScheduler.idle && !shardIndex.fullScanInFlight) return;
     }
   }
-  statsRefreshSettledForTests.add(drainStatsRefresh);
+  // drainStatsRefresh stays strongly reachable while this instance is: the
+  // session_shutdown handler calls it, so it lives in the factory's shared
+  // closure context. Keep it referenced from a handler if that call moves.
+  const drainStatsRefreshRef = new WeakRef(drainStatsRefresh);
+  for (const ref of statsRefreshSettledForTests) if (ref.deref() === undefined) statsRefreshSettledForTests.delete(ref);
+  statsRefreshSettledForTests.add(drainStatsRefreshRef);
 
   function buildCurrentStatsShard(state: "active" | "closed" = "active"): PersistedStatsShardV7 {
     const now = Date.now();
@@ -1293,13 +1374,16 @@ export default function (pi: ExtensionAPI) {
   }
 
   function persistCacheStats(ctx?: ExtensionContext, lifecycleState: "active" | "closed" = "active"): Promise<void> {
+    if (statsPersistPending) return Promise.resolve();
     const shard = buildCurrentStatsShard(lifecycleState);
     const path = instanceShardPath;
     return enqueuePersist(async () => {
       try {
         await writeStatsShardV7(path, shard);
         if (path === instanceShardPath) recordPersistedOwnShard(shard);
+        if (path === instanceShardPath) statsPersistPending = false;
       } catch (error) {
+        statsPersistPending = true;
         console.warn(`${LOG_PREFIX}: failed to persist cache stats shard`, error);
         if (!persistenceWarningShown) {
           persistenceWarningShown = true;
@@ -1337,12 +1421,18 @@ export default function (pi: ExtensionAPI) {
     // counters under an old epoch even though aggregation already hid them.
     // A refresh that fails (a persistent read error) must not cost the
     // persist: write the counters under the epochs known so far.
+    let refreshBeforePersistOk = true;
     try {
       await refreshShardAggregate();
     } catch (error) {
+      refreshBeforePersistOk = false;
+      statsPersistPending = true;
       console.warn(`${LOG_PREFIX}: footer stats refresh before persisting failed`, error);
     }
-    await persistCacheStats(ctx, lifecycleState);
+    if (refreshBeforePersistOk) {
+      statsPersistPending = false;
+      await persistCacheStats(ctx, lifecycleState);
+    }
     try {
       await refreshShardAggregate();
     } catch (error) {
@@ -1617,35 +1707,6 @@ export default function (pi: ExtensionAPI) {
   ensureRoutingRegistry();
 
   /**
-   * Check whether a model has an EXPLICIT supportsLongCacheRetention: true
-   * opt-in in models.json. Precedence mirrors Pi's effective model config:
-   * modelOverrides[model.id].compat, then models[].compat, then provider.compat.
-   *
-   * Returns true ONLY when the user explicitly opted in. Returns false for:
-   *   - Explicit false (opt-out)
-   *   - In models.json but field absent (Pi defaults to true — unsafe)
-   *   - Not in models.json at all (API-logged-in providers)
-   *   - File missing/unreadable
-   *
-   * The caller strips prompt_cache_retention when this returns false.
-   */
-  function hasExplicitLongRetentionOptIn(model: PiModel): boolean {
-    // Pi's built-in catalog only ever sets supportsLongCacheRetention: false, so
-    // an explicit true on the runtime model (provider extension or merged
-    // models.json) is as deliberate as one read from models.json directly.
-    // A value resolved from models.json (modelOverrides > model > provider)
-    // still wins, so an explicit false there is never overridden.
-    const configured = resolveExplicitCompatValue(
-      readEffectiveCompatConfig(),
-      model.provider,
-      model.id,
-      "supportsLongCacheRetention",
-    );
-    if (configured !== undefined) return configured.value === true;
-    return asRecord(model.compat)?.supportsLongCacheRetention === true;
-  }
-
-  /**
    * Request treatment that before_provider_request derives from a model's
    * identity. A native virtual request whose dispatched id matches several
    * credentialed providers is resolved only when this key agrees for all of
@@ -1659,12 +1720,24 @@ export default function (pi: ExtensionAPI) {
       hasExplicitLongRetentionOptIn(model),
       promptCacheRetention400Models.has(key),
       anthropicTtlOrderErrorModels.has(key),
-      isPromptCacheKeyOmittedForModel(model),
+      // The hook's final prompt_cache_key action, not its inputs: omit wins,
+      // then inject only while the fallback is on. "enabled", "auto" and an
+      // unset mode all inject, so only an action difference splits
+      // otherwise-equal candidates (PR #32). Non-proxy apis are always "none".
+      promptCacheKeyAction(model),
     ]);
   }
 
+  function promptCacheKeyAction(model: PiModel): "omit" | "inject" | "none" {
+    if (isPromptCacheKeyOmittedForModel(model)) return "omit";
+    return shouldInjectOpenAIPromptCacheKey() && shouldInjectOpenAIPromptCacheKeyForModel(model) ? "inject" : "none";
+  }
+
   pi.on("session_start", async (event, ctx) => {
-    if (isRuntimeOptimizerEnabled()) applyPersistedCacheRetention(process.env);
+    // Force long retention only for Pi built-in transports; an extension
+    // provider may reject it (issue #34). Restore never fires model_select, so
+    // the restored session's model is synced here.
+    syncCacheRetentionEnvForModel(ctx.model, ctx);
     // Do not block Pi's startup on historical stats (issue #28). The
     // restore runs in the background (chained after any earlier restore so
     // two never interleave) and the footer is published when it finishes.
@@ -1675,9 +1748,18 @@ export default function (pi: ExtensionAPI) {
     // The same extension instance lives on across session switches
     // (shutdown, then start): reopen what the shutdown closed.
     refreshScheduler.open();
+    statsRefreshSettledForTests.add(drainStatsRefreshRef);
     latestStatsCtx = ctx;
+    uninstallCacheHintsService ??= installCacheHints();
     const tui = ctx.mode === "tui";
-    if (sessionStartsHandled++ > 0) retireShardForSessionStart();
+    if (sessionStartsHandled++ > 0) {
+      // The previous session's per-request state: its shutdown normally
+      // clears it, but a start without one, or racing one, would inherit it.
+      latestCacheHint = undefined;
+      providerRequestStates.length = 0;
+      delete getProtocolGlobal().__piCacheOptimizerCacheKey__;
+      retireShardForSessionStart();
+    }
     resetStatsForSessionStart(event.reason, ctx);
     const previousRestore = statsRestorePromise;
     statsRestorePromise = previousRestore
@@ -1716,7 +1798,13 @@ export default function (pi: ExtensionAPI) {
   // "cache economics unavailable". Older hosts never emit this event.
   pi.on("cache_warming_decision", (event, ctx) => {
     if (!isZeroPriceWarmingEnabled()) return undefined;
-    const action = decideZeroPriceWarming(event, ctx.model);
+    // Between runs, only a user-chosen idle mode extends the override (Pi 1.5.1 made idle the default).
+    let idleExplicit = false;
+    if (isIdleWarmingDecision(event)) {
+      const setting = readHostCacheWarmingSetting();
+      idleExplicit = setting !== "unsupported" && setting.explicit && setting.mode === "idle";
+    }
+    const action = decideZeroPriceWarming(event, ctx.model, { idleExplicit });
     return action ? { action } : undefined;
   });
 
@@ -1730,6 +1818,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    // A session_start on this instance while the shutdown awaited owns the
+    // state from then on: the cleanup below must not undo it.
+    const shutdownGeneration = statsRestoreGeneration;
     try {
       // Close the gate first (no new background refresh, watcher event or
       // scan-triggered publish), then let what is in flight finish, then
@@ -1744,16 +1835,22 @@ export default function (pi: ExtensionAPI) {
         await retryUnpersistedRetiredShards();
       }
     } finally {
-      closeStatsRefreshGate();
-      latestCacheHint = undefined;
-      providerRequestStates.length = 0;
-      delete getProtocolGlobal().__piCacheOptimizerCacheKey__;
-      uninstallCacheHintsService();
-      restoreCacheRetentionEnv(STARTUP_CACHE_RETENTION_ENV);
+      if (shutdownGeneration === statsRestoreGeneration) {
+        closeStatsRefreshGate();
+        statsRefreshSettledForTests.delete(drainStatsRefreshRef);
+        latestStatsCtx = undefined;
+        latestCacheHint = undefined;
+        providerRequestStates.length = 0;
+        delete getProtocolGlobal().__piCacheOptimizerCacheKey__;
+        uninstallCacheHintsService?.();
+        uninstallCacheHintsService = undefined;
+        restoreCacheRetentionEnv(STARTUP_CACHE_RETENTION_ENV);
+      }
     }
   });
 
   pi.on("model_select", async (event, ctx) => {
+    syncCacheRetentionEnvForModel(event.model, ctx);
     if (runtimeOptimizerEnabled) notifyCacheCompatIfNeeded(resolveRouteModel(event.model, ctx) ?? event.model, ctx, warnedModels);
     await waitForStatsRestore();
     await refreshShardAggregate({ full: false });
@@ -1761,7 +1858,10 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event, _ctx) => {
+    // First, so the cache hint below publishes the retention this request uses.
+    syncCacheRetentionEnvForModel(_ctx.model, _ctx);
     latestCacheHint = undefined;
+    recordOverviewStripOutcome(undefined);
     // Clear the legacy global before any bypass/disable early return. A valid
     // rewrite path republishes the current session key below; otherwise callers
     // must not observe a stale key from the previously selected model/route.
@@ -1773,9 +1873,14 @@ export default function (pi: ExtensionAPI) {
 
     // The edits below are in-place: Pi's section order is never changed. Pi >= 0.86
     // already assembles sections from stable to variable (preamble, tools, rules,
-    // docs, project context, skills, cwd), so lifting content to the front would
-    // only produce empty section shells and move the identity text away from the
-    // start; measured prefix stability was identical with and without it.
+    // docs, addendum, project context, skills, model (Pi 1.9+), cwd, then custom
+    // sections such as Pi 1.9's codemode and mcp_servers, which built-in extensions
+    // add after this handler), so lifting content to the front would only produce
+    // empty section shells and move the identity text away from the start; measured
+    // prefix stability was identical with and without it. On a structured host no
+    // forced prompt is returned: it would replace every system message and drop
+    // those later sections. Pi overwrites the `model` option after the hooks, so
+    // event.systemPrompt (and the cache hint built from it) can name a stale model.
     const model = routedModel ?? _ctx.model;
     // Pi 0.99+ native virtual selections pick the physical model per request,
     // after this system prompt is built, so the API cannot be decided here.
@@ -1810,21 +1915,27 @@ export default function (pi: ExtensionAPI) {
 
     // Skill compression first, as a section edit when Pi supports it (see
     // compressSkillsViaSection); the string path below is the fallback.
-    const skillsViaSection = codexSkillCompressionBypass ? false : compressSkillsViaSection(event);
+    // On a structured host every editable input is compressed in place; a copy in an input this extension does not
+    // edit is reported as partial. A forced prompt is never returned there (it would drop later sections).
+    const sectionCompression = codexSkillCompressionBypass ? undefined : compressSkillsViaSectionDetailed(event);
 
-    // Strip per-turn churn from <session-overview>.
-    // Removing RECENT COMMITS, Working directory status, and
-    // Journal line count makes more of the session-overview stable
-    // across turns, which DeepSeek's prefix cache can then retain.
-    // This edit has no section to target, so a changed prompt is returned
-    // as a forced prompt.
-    const strippedPrompt = stripSessionOverviewChurn(event.systemPrompt);
+    const options = event.systemPromptOptions;
+    const structured = !!options?.sections && options.forceSystemPrompt === undefined;
+    // A forced string shadows later sections. On a structured host edit the owning inputs instead.
+    if (structured && event.systemPrompt.includes("<session-overview>")) {
+      stripSessionOverviewFromOptions(options);
+      // No forced-prompt fallback for a block in an input not edited here (it would drop later sections); doctor says so.
+      const residual = countUnstrippedOverviews(event.systemPrompt);
+      if (residual > 0) recordOverviewStripOutcome({ residual, at: Date.now() });
+    }
+    const prompt = event.systemPrompt;
+    const strippedPrompt = structured ? prompt : stripSessionOverviewChurn(prompt);
 
     // Fallback skill compression: substitute the verbose block in the string
     // (Pi < 0.86, or a forced prompt from an earlier handler). Deterministic from the same `event.systemPromptOptions.skills`,
     // so cache stability is unchanged. No-op if opted out, below
     // SKILL_COMPRESSION_MIN_COUNT, or if pi emitted a format we don't recognize.
-    const compressedPrompt = codexSkillCompressionBypass
+    const compressedPrompt = codexSkillCompressionBypass || structured
       ? strippedPrompt
       : compressSkillsInSystemPrompt(
           strippedPrompt,
@@ -1835,14 +1946,21 @@ export default function (pi: ExtensionAPI) {
     recordSkillCompressionOutcome(
       codexSkillCompressionBypass
         ? { applied: false, reason: "OpenAI Codex uses Pi's native skill index to preserve task trajectory", visibleSkills, at: Date.now() }
-        : skillsViaSection
-        ? { applied: "section", visibleSkills, at: Date.now() }
+        : sectionCompression
+        ? {
+          applied: "section",
+          visibleSkills,
+          at: Date.now(),
+          ...(sectionCompression.partial
+            ? { partial: true, residual: sectionCompression.residual, residualIn: locateUneditableSkillList(event.systemPromptOptions) }
+            : {}),
+        }
         : compressedPrompt !== strippedPrompt
           ? { applied: "string", visibleSkills, at: Date.now() }
           : { applied: false, reason: explainSkillCompressionSkip(strippedPrompt, event.systemPromptOptions), visibleSkills, at: Date.now() },
     );
-    const changed = compressedPrompt !== event.systemPrompt && compressedPrompt.trim().length > 0;
-    const finalPrompt = changed ? compressedPrompt : event.systemPrompt;
+    const changed = compressedPrompt !== prompt && compressedPrompt.trim().length > 0;
+    const finalPrompt = changed ? compressedPrompt : prompt;
 
     // Responses family (codex-responses, responses, azure-responses): Pi owns the
     // prompt_cache_key there and no cache hint is published for router consumers.
@@ -1873,7 +1991,16 @@ export default function (pi: ExtensionAPI) {
     return changed ? { systemPrompt: finalPrompt } : {};
   });
 
+  pi.on("turn_start", (_event, ctx) => {
+    // Every agent run (including retries and queued messages) emits turn_start
+    // before Pi prepares the request, after any model change mid-run.
+    syncCacheRetentionEnvForModel(ctx.model, ctx);
+  });
+
   pi.on("before_provider_headers", (event, ctx) => {
+    // Last sync before the provider's stream reads PI_CACHE_RETENTION. Native
+    // virtual selections keep forcing long (the physical model is unknown here).
+    syncCacheRetentionEnvForModel(ctx.model, ctx);
     // Pi transforms headers before the payload exists and passes no model, so a
     // native virtual request's physical model is unknown here. Fail closed; Pi
     // core still sends the physical model's own configured affinity headers.
@@ -1942,12 +2069,12 @@ export default function (pi: ExtensionAPI) {
     // proxies that reject unknown fields with HTTP 400. The gate undoes only that
     // side effect; see decidePromptCacheRetention for the order and reasons.
     if (runtimeOptimizerEnabled && typeof asRecord(requestPayload)?.prompt_cache_retention === "string") {
-      const decision = decidePromptCacheRetention({
+      // The short-only retention decision (src/retention-sync.ts) asks the same question through the same
+      // promptCacheRetentionGateInputFor, so "forced long has an effect" never disagrees with this gate.
+      const decision = decidePromptCacheRetention(promptCacheRetentionGateInputFor(requestModel, {
         providerRejected: !!requestModel && promptCacheRetention400Models.has(modelKey(requestModel)),
-        officialOpenAI: !!requestModel && isOfficialOpenAIBaseUrl(requestModel),
-        explicitOptIn: !!requestModel && hasExplicitLongRetentionOptIn(requestModel),
         userRequestedLong: userRequestedLongCacheRetention(),
-      });
+      }));
       recordPromptCacheRetentionDecision(requestModel ? modelKey(requestModel) : undefined, decision);
       if (!decision.keep) {
         const stripped = withoutPromptCacheRetention(requestPayload);
@@ -1972,7 +2099,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("after_provider_response", async (event, ctx) => {
-    const pendingStates = providerRequestStates.filter((state) => !state.responseReceived);
+    const now = Date.now();
+    const pendingStates = providerRequestStates.filter((state) => isAwaitingProviderResponse(state, now));
     let responseState: ProviderRequestState | undefined;
     if (pendingStates.length === 1) {
       responseState = pendingStates[0];
@@ -1989,7 +2117,14 @@ export default function (pi: ExtensionAPI) {
         for (const state of pendingStates) state.correlationAmbiguous = true;
       }
     }
-    if (responseState) responseState.responseReceived = true;
+    // Pi 1.6.1+ also fires this hook for HTTP error responses and for every
+    // retried attempt, while before_provider_request fired once. A retryable
+    // error is not the request's last response: keep its record pending so the
+    // retry's response (and a concurrent request's) still correlates exactly.
+    if (responseState) {
+      if (isRetryableProviderStatus(event.status, event.headers)) responseState.retryableErrorAt = now;
+      else responseState.responseReceived = true;
+    }
     // A native virtual request whose physical provider could not be pinned
     // records no model-scoped header evidence; finalized assistant messages
     // still carry exact provider/model identity.
@@ -2021,7 +2156,7 @@ export default function (pi: ExtensionAPI) {
       if (!warnedPromptCacheKeyRejectedModels.has(key)) {
         warnedPromptCacheKeyRejectedModels.add(key);
         ctx.ui.notify(
-          `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair. No configuration was changed automatically.`,
+          `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair (on Pi 1.5.1+ you can instead set compat.promptCacheKeyMode to \"disabled\" for this model in models.json modelOverrides). No configuration was changed automatically.`,
           "warning",
         );
       }
@@ -2047,7 +2182,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     // ── 403: proxy/CDN/WAF blocking ──
-    if (event.status === 403) {
+    // A JSON 403 is an API-level refusal (no balance, model not allowed), not a
+    // block page; Pi 1.6.1+ reports it for every OpenAI-compatible endpoint.
+    if (event.status === 403 && !isJsonContentType(event.headers)) {
       const key403 = modelKey(model);
 
       // Case 1: Pi's custom session-affinity headers are enabled. Offer the
@@ -2149,7 +2286,7 @@ export default function (pi: ExtensionAPI) {
         if (!warnedPromptCacheKeyRejectedModels.has(key)) {
           warnedPromptCacheKeyRejectedModels.add(key);
           ctx.ui.notify(
-            `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair. No configuration was changed automatically.`,
+            `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair (on Pi 1.5.1+ you can instead set compat.promptCacheKeyMode to \"disabled\" for this model in models.json modelOverrides). No configuration was changed automatically.`,
             "warning",
           );
         }
@@ -2267,7 +2404,10 @@ export default function (pi: ExtensionAPI) {
       recordRecentSample(sk, usage ?? { cacheRead: 0, cacheWrite: 0, totalInput: 0 }, missingFields);
     }
 
-    if (!usage) {
+    // A successful stream can omit usage; Pi normalizes that to zeros, not a measured miss. Only all three zero
+    // (input, cache read, cache write) counts as missing, matching missingFields above: a response reporting
+    // cache reads with zero input is a measured hit (PR #35).
+    if (!usage || (usage.totalInput === 0 && usage.cacheRead === 0 && usage.cacheWrite === 0)) {
       if (routedModelChanged) schedulePersistCacheStats(ctx);
       return;
     }
@@ -2359,7 +2499,7 @@ export default function (pi: ExtensionAPI) {
     getCurrentSessionHash: () => currentSessionHash,
     getLastStatusText: () => lastStatusText,
     clearLastStatusText: () => { lastStatusText = undefined; },
-    getCacheWarmingMode: () => readCacheWarmingMode(typeof pi.getSettings === "function" ? () => pi.getSettings() : undefined),
+    getCacheWarmingSetting: () => readHostCacheWarmingSetting(),
   });
 
   pi.registerCommand("cache-optimizer", {
